@@ -1,109 +1,105 @@
-# Unisys Challenge 07 — Credit Card Fraud Detection with Quantum Machine Learning (QSVM)
+# Unisys Challenge 07 — Hybrid Quantum-Classical Credit Card Fraud Detection (QSVM)
 
-This repository implements an end-to-end, leakage-free comparison between classical fraud detection baselines (**Logistic Regression**, **Random Forest**), a standalone **4-qubit Quantum Kernel Support Vector Machine (QSVM)**, and a **Two-Stage (Pre-Filter + QSVM)** cascade built with PennyLane (`lightning.qubit`) and `scikit-learn`.
+Production-ready, leak-free hybrid fraud detection system combining classical baselines (**Logistic Regression**, **Random Forest**), a **4-qubit PennyLane Quantum Kernel Support Vector Machine (QSVM)**, and a guardrailed **Two-Stage (Calibrated Classical Pre-Filter + Selective QSVM)** cascade with cost-sensitive threshold tuning, dispute-auditable reason codes, PSI drift monitoring, and a FastAPI scoring microservice.
 
 ---
 
-## Project Structure
+## System Architecture
 
-- `data_and_baselines.py` — Loads `data\creditcard.csv` if present (or generates a deterministic 25,000-row synthetic dataset with a `0.200%` fraud rate), applies a stratified 80/20 split, fits `RobustScaler` strictly on the training split, and evaluates Logistic Regression and Random Forest baselines.
-- `qsvm_fraud.py` — Reuses the leak-free split and scaling pipeline, compresses 30 scaled features down to 4 dimensions via a train-only `StandardScaler -> PCA(4) -> StandardScaler -> tanh` angle pipeline, evaluates a 4-qubit ZZ-entangling compute-uncompute quantum kernel, trains `SVC(kernel="precomputed", class_weight="balanced", probability=True)`, adds a Stage-1 classical pre-filter (`LogisticRegression`) with train-OOF routing thresholds, and prints PennyLane circuit diagnostics and benchmark metrics.
-- `report_and_deliverables.py` — Reuses `qsvm_fraud.py` to evaluate Logistic Regression, Random Forest, standalone QSVM, and Two-Stage (Pre-Filter + QSVM) on the exact same 500-sample stratified split (`350` train / `150` test by default) and exports `qsvm_circuit.png`, `pr_comparison.png`, and `results.csv`.
+```mermaid
+flowchart LR
+    Tx["Incoming Transaction (30 Features)"] --> Scaler["Train-Only RobustScaler"]
+    Scaler --> Stage1["Stage 1: Platt-Calibrated Logistic Regression"]
+    Stage1 -- "p < 0.20 or p > 0.80 (Fast Path ~96%)" --> Thresh["Cost-Tuned Threshold (t* = 0.1510)"]
+    Stage1 -- "0.20 <= p <= 0.80 (Gray-Zone ~4%)" --> Guard["Timeout & Exception Guard (timeout_s = 2.0s)"]
+    Guard --> Red["Train-Only 4D Reducer (PCA-4 or Mutual-Info-4)"]
+    Red --> QKernel["4-Qubit ZZ Quantum Kernel (Cached Train Statevectors / Shot QNode)"]
+    QKernel --> Blend["Blended Score + QSVM Margin"]
+    Guard -- "Timeout / Error Fallback" --> Thresh
+    Blend --> Thresh
+    Thresh --> Out["Decision + Stage-1 Top-3 & QSVM Margin Reason Codes"]
+    Out -. "shadow_mode=True (Async Queue)" .-> Audit["shadow_audit.jsonl"]
+```
+
+### Repository Modules
+
+- `data_and_baselines.py` — Loads `data\creditcard.csv` (or falls back to a deterministic 25,000-row synthetic dataset at `0.200%` fraud prevalence), performs a stratified 80/20 split, fits `RobustScaler` strictly on `X_train`, and benchmarks Logistic Regression and Random Forest.
+- `qsvm_fraud.py` — Implements:
+  - **`QuantumBackendConfig`**: Portable PennyLane device abstraction supporting analytic statevector execution (`backend="lightning.qubit", shots=None`) and shot-sampled QPU emulation (`backend="default.qubit", shots=1024`).
+  - **Configurable Leak-Free 4-Feature Reduction**: `reduction="pca"` (`PCA(4)`) vs. `reduction="mutual_info"` (`SelectKBest(mutual_info_classif, k=4)`) fitted strictly on training folds before `StandardScaler -> tanh` angle bounding.
+  - **`Stage2QuantumSVM`**: Caches fitted training embeddings (`N_train x 4`) and statevectors (`N_train x 16`) during `fit()` so inference on new test batches computes only `N_test x N_train` overlaps without recomputing `N_train x N_train` kernels, degrading gracefully to shot-sampled QNode overlaps when `shots` is set.
+  - **Dispute Reason-Code Builders**: Ranks each transaction's top 3 contributing scaled features from Stage 1 (`|coef_i * x_scaled_i|`, direction, and scaled value) and extracts the signed Stage-2 RKHS hyperplane margin (`qsvm_decision_margin`).
+- `field_guardrails.py` — Implements `tune_threshold_for_cost(y_true, y_prob, fn_cost=10.0, fp_cost=1.0)` on 5-fold stratified out-of-fold training probabilities and `score_with_fallback(...)` with `[0.20, 0.80]` gray-zone escalation, a strict `2.0s` timeout guard, automatic Stage-1 fallback, `p95_latency_ms` telemetry, and per-transaction dispute `reason_codes`.
+- `report_and_deliverables.py` — Runs the unified 500-sample (`350` train / `150` test) benchmark, compares `PCA-4` vs. `Mutual-Info-4` and default (`0.50`) vs. cost-tuned (`0.1510`) Two-Stage performance, and exports `qsvm_circuit.png`, `pr_comparison.png`, `results.csv`, and `field_guardrails.log`.
+- `drift_monitor.py` — Computes Population Stability Index (PSI) on the top 4 features between training reference data and incoming batches, checks whether Stage-2 escalation shifts by more than `±15%` from baseline, and emits structured JSON alerts.
+- `serve_api.py` — FastAPI service (`GET /health`, `POST /score`) loading persisted Two-Stage artifacts (`artifacts\two_stage_artifacts.joblib`), scoring single or batch transactions via `score_with_fallback`, returning `{prediction, fraud_prob, stage_used, fallback_used, latency_ms, reason_codes}`, and logging `shadow_mode=True` traffic non-blockingly to `shadow_audit.jsonl`.
+- `tests/test_pipeline.py` — Automated `pytest` suite verifying deterministic reproducibility, backend portability (`shots=None` vs. `shots=1024`), timeout fallback, zero data leakage, and FastAPI `POST /score` + shadow audit logging.
 
 ---
 
 ## How to Run (`.venv`)
 
-All commands use the project virtual environment at `E:\unisys_codered\.venv\Scripts\python.exe`.
+All commands use the workspace virtual environment `E:\unisys_codered\.venv\Scripts\python.exe`.
 
-> **Dataset note:** Place the Kaggle credit card dataset at `E:\unisys_codered\data\creditcard.csv` to run on real transactions. When absent, the pipeline automatically falls back to a deterministic synthetic dataset (`25,000` samples, `30` features, `50` fraud cases / `0.200%`).
+### 1. Classical Baselines & QSVM Benchmark (`qsvm_fraud.py`)
+```powershell
+# Full 80/20 classical baselines
+E:\unisys_codered\.venv\Scripts\python.exe E:\unisys_codered\data_and_baselines.py
 
-1. **Run classical baselines on the full 80/20 split:**
-   ```powershell
-   E:\unisys_codered\.venv\Scripts\python.exe E:\unisys_codered\data_and_baselines.py
-   ```
+# Default analytic QSVM + Two-Stage smoke test (lightning.qubit, shots=None, PCA-4 vs. Mutual-Info-4)
+E:\unisys_codered\.venv\Scripts\python.exe E:\unisys_codered\qsvm_fraud.py --smoke-test
 
-2. **Run the QSVM smoke test (500 total samples: 350 train / 150 test + shape/kernel/routing assertions):**
-   ```powershell
-   E:\unisys_codered\.venv\Scripts\python.exe E:\unisys_codered\qsvm_fraud.py --smoke-test
-   ```
+# Mutual-Information 4-feature reduction mode
+E:\unisys_codered\.venv\Scripts\python.exe E:\unisys_codered\qsvm_fraud.py --reduction mutual_info
 
-3. **Run the full QSVM + Two-Stage pipeline (defaults to 500 total samples: 350 train / 150 test; customizable via flags):**
-   ```powershell
-   E:\unisys_codered\.venv\Scripts\python.exe E:\unisys_codered\qsvm_fraud.py
-   ```
+# Shot-based QPU simulation on default.qubit (graceful QNode fallback with 1024 shots)
+E:\unisys_codered\.venv\Scripts\python.exe E:\unisys_codered\qsvm_fraud.py --backend default.qubit --shots 1024 --train-samples 40 --test-samples 20
+```
 
-4. **Generate the unified benchmark table, circuit diagram, and PR comparison chart:**
-   ```powershell
-   E:\unisys_codered\.venv\Scripts\python.exe E:\unisys_codered\report_and_deliverables.py
-   ```
+### 2. Unified Deliverables & Field Guardrails (`report_and_deliverables.py`)
+```powershell
+E:\unisys_codered\.venv\Scripts\python.exe E:\unisys_codered\report_and_deliverables.py
+```
 
----
+### 3. Drift Monitor (`drift_monitor.py`)
+```powershell
+# Fast synthetic clean + drifted alert verification
+E:\unisys_codered\.venv\Scripts\python.exe E:\unisys_codered\drift_monitor.py --smoke-test
 
-## Quantum Circuit Diagnostics
+# Evaluate top-4 feature PSI and ±15% Stage-2 escalation drift on the 350/150 split
+E:\unisys_codered\.venv\Scripts\python.exe E:\unisys_codered\drift_monitor.py
+```
 
-The QSVM uses a 2-layer, 4-qubit ZZ-entangling feature map (`Hadamard` + `RY(x)` + `RZ(x)` followed by ring `CNOT–RZ(x_i * x_j)–CNOT` entanglers) inside a compute-uncompute fidelity kernel circuit $|\langle \phi(x_1) | \phi(x_2) \rangle|^2$, inspected via `qml.specs` (`qsvm_circuit.png`):
+### 4. FastAPI Scoring Server (`serve_api.py`)
+```powershell
+# In-process endpoint & shadow_audit.jsonl smoke test
+E:\unisys_codered\.venv\Scripts\python.exe E:\unisys_codered\serve_api.py --smoke-test
 
-| Metric | Value |
-| --- | --- |
-| PennyLane device | `lightning.qubit` |
-| Qubit count | `4` |
-| Feature map layers | `2` |
-| Total gate count (compute + uncompute) | `96` |
-| Circuit depth | `60` |
-| Gate breakdown | `Hadamard`: 8, `RY`: 8, `RZ`: 16, `CNOT`: 16, `Adjoint(CNOT)`: 16, `Adjoint(RZ)`: 16, `Adjoint(RY)`: 8, `Adjoint(Hadamard)`: 8 |
+# Start live FastAPI server on http://127.0.0.1:8000 (Swagger UI at /docs)
+E:\unisys_codered\.venv\Scripts\python.exe E:\unisys_codered\serve_api.py --host 127.0.0.1 --port 8000
 
----
+# Score a transaction from PowerShell (with shadow_mode=true logging to shadow_audit.jsonl)
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/score" -ContentType "application/json" -Body '{"features": {"Time": 406.0, "V10": -2.7723, "V12": -2.8999, "V14": -4.2893, "V17": -2.8301, "Amount": 149.62}, "shadow_mode": true}'
+```
 
-## Comparative Findings
-
-### Unified Benchmark (`report_and_deliverables.py` / `results.csv`)
-All four models were trained on the exact same `350`-sample training subset (`21` fraud, `6.00%`) and evaluated on the same `150`-sample test subset (`9` fraud, `6.00%`) drawn from `E:\unisys_codered\data\creditcard.csv` (`500` total samples, preserving the `6.00%` class ratio across splits). Classical models used all `30` `RobustScaler`-normalized features; QSVM compressed those features on the training subset to `4` PCA dimensions (`52.22%` explained variance) to match `4` qubits. In the Two-Stage pipeline, the Stage-1 classical pre-filter routed `80/150` test transactions (`53.33%`, probability band `[0.0033, 0.6500]`) to the QSVM.
-
-| Model | TP | TN | FP | FN | Precision | Recall | F1 | ROC-AUC | PR-AUC | Runtime (s) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Logistic Regression | 8 | 136 | 5 | 1 | 0.6154 | 0.8889 | 0.7273 | 0.9764 | 0.9145 | 0.0163 |
-| Random Forest | 8 | 139 | 2 | 1 | 0.8000 | 0.8889 | 0.8421 | 0.9448 | 0.8797 | 0.7137 |
-| QSVM (4-qubit ZZ) | 5 | 140 | 1 | 4 | 0.8333 | 0.5556 | 0.6667 | 0.9212 | 0.6875 | 2.6790 |
-| Two-Stage (Pre-Filter + QSVM) | 8 | 137 | 4 | 1 | 0.6667 | 0.8889 | 0.7619 | 0.9819 | 0.9201 | 2.5364 |
-
-### Key Takeaways
-- **Two-Stage cascade gains:** Routing only uncertain transactions (`80/150`, `53.33%` escalation rate) through the 4-qubit QSVM achieved the highest ranking metrics across all evaluated models (`ROC-AUC = 0.9819`, `PR-AUC = 0.9201`), while improving precision (`0.6667` vs. `0.6154`) and `F1` (`0.7619` vs. `0.7273`) over standalone Logistic Regression at the same `0.8889` recall (`8/9` fraud cases).
-- **Precision vs. recall tradeoff:** Standalone QSVM achieved the highest precision (`0.8333`, only `1` false positive) on `4` PCA components, but missed `4/9` fraud cases (`Recall = 0.5556`), whereas Random Forest achieved the highest `F1` (`0.8421`, `Precision = 0.8000`, `Recall = 0.8889`).
-- **Dimensionality compression bottleneck:** Compressing `30` features down to `4` PCA components retained `52.22%` of feature variance in the `350`-sample training subset, limiting standalone QSVM recall compared to the `30`-feature classical baselines.
-- **Runtime vs. accuracy:** Using statevector caching (`kernel mode=statevector`), standalone QSVM took `2.6790s` (`1.9156s` in `--smoke-test`) and Two-Stage took `2.5364s` (`1.7029s` in `--smoke-test`) for `350` train / `150` test samples—slower than Logistic Regression (`0.0163s`) and Random Forest (`0.7137s`). Users can still pass `--train-samples 40 --test-samples 24 --kernel-mode qnode` for a smaller pairwise QNode check.
-
-Deliverables generated by `report_and_deliverables.py`:
-- `qsvm_circuit.png` — Visual diagram of the 4-qubit compute-uncompute quantum kernel circuit.
-- `pr_comparison.png` — Precision-Recall curves with PR-AUC and `0.0600` prevalence baseline.
-- `results.csv` — Machine-readable summary of all confusion counts, metrics, and runtimes.
+### 5. Automated Test Suite (`pytest`)
+```powershell
+E:\unisys_codered\.venv\Scripts\python.exe -m pytest -v
+```
 
 ---
 
-## Scaling & Hardware Noise Limitations
+## Benchmark & Guardrail Highlights (`350` Train / `150` Test)
 
-1. **Quadratic kernel scaling ($O(N^2)$):** Computing a full training Gram matrix requires $N_{\text{train}}(N_{\text{train}} - 1)/2$ unique kernel evaluations and $N_{\text{test}} \times N_{\text{train}}$ test evaluations. On a `20,000`-transaction training set, direct pairwise evaluation would require ~`200 million` circuit evaluations—impractical on both simulators and QPUs without landmark/Nyström approximations.
-2. **Qubit bottleneck & lossy compression:** Current NISQ-scale qubit budgets (`4` qubits here) force aggressive dimensionality reduction (`30 -> 4` via PCA), sacrificing nearly half of the dataset variance (`52.22%` retained) before quantum encoding even begins.
-3. **Two-qubit gate noise and circuit depth:** Each compute-uncompute kernel call executes `96` gates at circuit depth `60`, including `32` total `CNOT`/`Adjoint(CNOT)` entangling gates. On real superconducting or trapped-ion hardware, two-qubit gate infidelities, readout errors, and decoherence rapidly degrade state overlap estimates.
-4. **Finite-shot variance and kernel concentration:** On physical QPUs, kernel entries are estimated from $S$ measurement shots (shot noise $\propto 1/\sqrt{S}$). With deeper entangling circuits or more qubits, kernel values concentrate exponentially around a constant, flattening decision boundaries unless bandwidth/angle scaling is carefully tuned.
-5. **Extreme class imbalance calibration:** At `~0.2%` real-world fraud prevalence, probability calibration (`Platt scaling` via `SVC(probability=True)`) and decision thresholds must be tuned on held-out validation splits rather than default `0.5` thresholds.
+| Model | Threshold | TP | TN | FP | FN | Precision | Recall | F1 | ROC-AUC | PR-AUC | Expected Cost (`10·FN + FP`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Logistic Regression | `0.5000` | 8 | 136 | 5 | 1 | 0.6154 | 0.8889 | 0.7273 | 0.9764 | 0.9145 | `15.0` |
+| Random Forest | `0.5000` | 8 | 139 | 2 | 1 | 0.8000 | 0.8889 | 0.8421 | 0.9448 | 0.8797 | `12.0` |
+| QSVM (4-qubit ZZ, PCA-4) | `0.5000` | 5 | 140 | 1 | 4 | 0.8333 | 0.5556 | 0.6667 | 0.9212 | 0.6875 | `41.0` |
+| Two-Stage (Pre-Filter + QSVM, PCA-4) | `0.5000` | 8 | 137 | 4 | 1 | 0.6667 | 0.8889 | 0.7619 | 0.9819 | 0.9201 | `14.0` |
+| Two-Stage (Pre-Filter + QSVM, Mutual-Info-4) | `0.5000` | 8 | 137 | 4 | 1 | 0.6667 | 0.8889 | 0.7619 | 0.9732 | 0.9121 | `14.0` |
+| Two-Stage Guardrailed (Default `0.50`) | `0.5000` | 5 | 141 | 0 | 4 | 1.0000 | 0.5556 | 0.7143 | 0.9764 | 0.9145 | `40.0` |
+| **Two-Stage Guardrailed (Cost-Tuned)** | **`0.1510`** | **8** | **141** | **0** | **1** | **1.0000** | **0.8889** | **0.9412** | **0.9764** | **0.9145** | **`10.0`** |
 
----
-
-## 4-Phase Deployment Roadmap
-
-1. **Phase 1 — Classical Baseline & Leak-Free Feature Governance**
-   - Deploy `Logistic Regression` and `Random Forest` (or gradient-boosted trees) as production baselines behind the strict split/scaler contract (`RobustScaler` fitted on training windows only).
-   - Establish cost-weighted fraud alerting thresholds and continuous PR-AUC / false-positive-rate SLAs.
-
-2. **Phase 2 — Simulator-Grade QML Kernel R&D & Feature Selection**
-   - Replace unsupervised PCA compression with supervised feature selection or trainable classical projection heads (e.g., metric-learning / autoencoder bottlenecks) that preserve fraud-relevant variance in `4–8` qubits.
-   - Benchmark kernel-target alignment and bandwidth scaling across balanced subsamples before touching quantum hardware.
-
-3. **Phase 3 — Scalable & Noise-Resilient Quantum Execution**
-   - Introduce **Nyström / landmark kernel approximations** (reducing complexity from $O(N^2)$ to $O(N \cdot M)$ with $M \ll N$ support prototypes) and batch circuit execution.
-   - Validate transpiled circuits under realistic noise models and apply error mitigation (zero-noise extrapolation, readout error mitigation) on `8–16` qubit QPUs.
-
-4. **Phase 4 — Hybrid Shadow Scoring & Selective Routing**
-   - Deploy QSVM in shadow mode alongside classical production models, routing only ambiguous/high-value transactions (where classical confidence sits near the decision boundary) to quantum-enhanced scoring.
-   - Monitor concept drift, calibration stability, QPU queue latency, and end-to-end fraud capture lift before promoting to active decisioning.
+- **Quantum Circuit Specs**: `4` qubits, `2` ZZ-entangling layers, `96` total compute-uncompute gates, circuit depth `60`.
+- **Guardrail Telemetry**: `escalation_rate = 4.00%` (`6/150` routed in `[0.20, 0.80]`), `fallback_count = 0`, `p95_latency_ms = ~6.0 ms`.

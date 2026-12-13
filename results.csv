@@ -1,5 +1,8 @@
-Model,TP,TN,FP,FN,Precision,Recall,F1,ROC-AUC,PR-AUC,Runtime_s
-Logistic Regression,8,136,5,1,0.6154,0.8889,0.7273,0.9764,0.9145,0.0136
-Random Forest,8,139,2,1,0.8,0.8889,0.8421,0.9448,0.8797,0.5064
-QSVM (4-qubit ZZ),5,140,1,4,0.8333,0.5556,0.6667,0.9212,0.6875,2.073
-Two-Stage (Pre-Filter + QSVM),8,137,4,1,0.6667,0.8889,0.7619,0.9819,0.9201,1.9331
+Model,TP,TN,FP,FN,Precision,Recall,F1,ROC-AUC,PR-AUC,Runtime_s,Threshold,Expected_Cost,Escalation_Rate,Fallback_Count,P95_Latency_ms
+Logistic Regression,8,136,5,1,0.6154,0.8889,0.7273,0.9764,0.9145,0.0115,0.5,15.0,,,
+Random Forest,8,139,2,1,0.8,0.8889,0.8421,0.9448,0.8797,0.4027,0.5,12.0,,,
+QSVM (4-qubit ZZ),5,140,1,4,0.8333,0.5556,0.6667,0.9212,0.6875,1.7726,0.5,40.0,,,
+Two-Stage (Pre-Filter + QSVM),8,137,4,1,0.6667,0.8889,0.7619,0.9819,0.9201,1.548,0.5,14.0,,,
+"Two-Stage (Pre-Filter + QSVM, Mutual-Info-4)",8,137,4,1,0.6667,0.8889,0.7619,0.9732,0.9121,1.6887,0.5,14.0,,,
+Two-Stage Guardrailed (Default 0.50),5,141,0,4,1.0,0.5556,0.7143,0.9764,0.9145,8.4914,0.5,40.0,0.04,0.0,5.8355
+Two-Stage Guardrailed (Cost-Tuned),8,141,0,1,1.0,0.8889,0.9412,0.9764,0.9145,8.4914,0.151,10.0,0.04,0.0,5.8355

@@ -1,0 +1,762 @@
+"""Field deployment guardrails for the Two-Stage (Classical + QSVM) fraud pipeline.
+
+Implements two production safeguards for hybrid quantum-classical fraud scoring:
+  1. ``tune_threshold_for_cost``: Selects an asymmetric-cost optimal decision
+     threshold minimizing ``fn_cost * FN + fp_cost * FP`` from stratified
+     out-of-fold (OOF) validation probabilities on the training split (avoiding
+     in-sample overfitting on small quantum benchmark sample counts).
+  2. ``score_with_fallback``: Wraps Stage-2 QSVM inference behind a configurable
+     gray-zone probability band (``[0.20, 0.80]`` by default), enforces a strict
+     per-transaction timeout guard (``timeout_s=2.0``), tracks per-sample
+     latency (``p95_latency_ms``), and automatically falls back to the calibrated
+     Stage-1 classical probability upon timeout or exception.
+"""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+from dataclasses import dataclass, field
+import logging
+from pathlib import Path
+import time
+from typing import Any, Callable
+import warnings
+
+import numpy as np
+from sklearn.calibration import CalibratedClassifierCV
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import StratifiedKFold
+from sklearn.svm import SVC
+
+from data_and_baselines import (
+    DEFAULT_DATA_PATH,
+    RANDOM_STATE,
+    EvaluationResult,
+    evaluate_model,
+    load_fraud_dataset,
+    prepare_stratified_splits,
+)
+from qsvm_fraud import (
+    N_QUBITS,
+    VALID_REDUCTION_MODES,
+    QuantumBackendConfig,
+    Stage2QuantumSVM,
+    build_dispute_reason_codes,
+    build_quantum_kernel_components,
+    extract_stage1_linear_coef,
+    select_stratified_subset,
+)
+
+logger = logging.getLogger("field_guardrails")
+
+
+@dataclass(frozen=True)
+class FallbackScoreResult:
+    """Outputs and operational telemetry from gray-zone QSVM scoring with fallback."""
+
+    y_prob: np.ndarray
+    classical_prob: np.ndarray
+    escalated_mask: np.ndarray
+    fallback_mask: np.ndarray
+    latencies_ms: np.ndarray
+    escalated_count: int
+    escalation_rate: float
+    fallback_count: int
+    p95_latency_ms: float
+    low_band: float
+    high_band: float
+    timeout_s: float
+    fallback_reasons: list[str]
+    reason_codes: list[list[str]] = field(default_factory=list)
+    qsvm_decision_margins: np.ndarray = field(
+        default_factory=lambda: np.empty(0, dtype=float)
+    )
+
+
+@dataclass(frozen=True)
+class GuardrailBenchmarkResult:
+    """End-to-end cost-tuning and fallback guardrail metrics on a train/test split."""
+
+    tuned_threshold: float
+    fn_cost: float
+    fp_cost: float
+    oof_prob: np.ndarray
+    oof_default_cost: float
+    oof_tuned_cost: float
+    escalation_rate: float
+    escalated_count: int
+    test_count: int
+    fallback_count: int
+    p95_latency_ms: float
+    low_band: float
+    high_band: float
+    timeout_s: float
+    default_metrics: EvaluationResult
+    tuned_metrics: EvaluationResult
+    default_cost: float
+    tuned_cost: float
+    runtime_s: float
+    scoring: FallbackScoreResult
+
+
+def compute_expected_cost(
+    y_true: np.ndarray,
+    y_pred: np.ndarray,
+    fn_cost: float = 10.0,
+    fp_cost: float = 1.0,
+) -> float:
+    """Compute asymmetric misclassification cost ``fn_cost * FN + fp_cost * FP``."""
+    y_true_arr = np.asarray(y_true, dtype=int)
+    y_pred_arr = np.asarray(y_pred, dtype=int)
+    fn = int(np.sum((y_pred_arr == 0) & (y_true_arr == 1)))
+    fp = int(np.sum((y_pred_arr == 1) & (y_true_arr == 0)))
+    return float(fn_cost * fn + fp_cost * fp)
+
+
+def tune_threshold_for_cost(
+    y_true: np.ndarray,
+    y_prob: np.ndarray,
+    fn_cost: float = 10.0,
+    fp_cost: float = 1.0,
+) -> float:
+    """Pick the decision threshold minimizing ``fn_cost * FN + fp_cost * FP``.
+
+    Expects ``y_prob`` to be stratified out-of-fold validation probabilities
+    computed on the training split so threshold tuning does not overfit
+    in-sample scores on small sample counts.
+
+    Among thresholds achieving the minimum total OOF cost, ties are broken by
+    highest F1 score, then highest recall, and finally the midpoint (maximum
+    decision margin) of the winning contiguous threshold plateau.
+    """
+    y_true_arr = np.asarray(y_true, dtype=int).ravel()
+    y_prob_arr = np.asarray(y_prob, dtype=float).ravel()
+
+    if y_true_arr.shape[0] == 0 or y_true_arr.shape != y_prob_arr.shape:
+        raise ValueError(
+            f"y_true and y_prob must be non-empty 1D arrays of equal length; "
+            f"got {y_true_arr.shape} vs {y_prob_arr.shape}."
+        )
+    if not np.all(np.isfinite(y_prob_arr)):
+        raise ValueError("y_prob contains non-finite values.")
+    if fn_cost < 0.0 or fp_cost < 0.0:
+        raise ValueError(f"Costs must be non-negative; got fn_cost={fn_cost}, fp_cost={fp_cost}.")
+    if not np.all(np.isin(y_true_arr, [0, 1])):
+        raise ValueError("y_true must contain binary labels in {0, 1}.")
+
+    probs = np.clip(y_prob_arr, 0.0, 1.0)
+    unique_p = np.unique(probs)
+    midpoints = (
+        0.5 * (unique_p[:-1] + unique_p[1:])
+        if len(unique_p) > 1
+        else np.array([0.5], dtype=float)
+    )
+    grid = np.linspace(0.01, 0.99, 981)
+    boundary_candidates = np.array(
+        [
+            max(1e-4, 0.5 * float(unique_p[0])),
+            min(1.0 - 1e-4, 0.5 * (float(unique_p[-1]) + 1.0)),
+            0.50,
+        ],
+        dtype=float,
+    )
+
+    candidates = np.unique(
+        np.clip(np.concatenate([midpoints, grid, boundary_candidates]), 1e-4, 1.0 - 1e-4)
+    )
+
+    preds = probs[:, None] >= candidates[None, :]
+    pos_mask = (y_true_arr == 1)[:, None]
+    neg_mask = ~pos_mask
+
+    tp = np.sum(preds & pos_mask, axis=0)
+    fp = np.sum(preds & neg_mask, axis=0)
+    fn = np.sum((~preds) & pos_mask, axis=0)
+    costs = fn_cost * fn + fp_cost * fp
+
+    min_cost = float(np.min(costs))
+    tied_idx = np.flatnonzero(np.isclose(costs, min_cost, atol=1e-9))
+
+    denom = np.maximum(2 * tp[tied_idx] + fp[tied_idx] + fn[tied_idx], 1)
+    f1_tied = (2.0 * tp[tied_idx]) / denom
+    best_f1 = float(np.max(f1_tied))
+    tied_idx = tied_idx[np.isclose(f1_tied, best_f1, atol=1e-9)]
+
+    best_tp = int(np.max(tp[tied_idx]))
+    tied_idx = tied_idx[tp[tied_idx] == best_tp]
+
+    # Split into contiguous index runs in case multiple plateaus tie identically,
+    # then choose the widest margin plateau (tie-breaking closest to 0.50).
+    splits = np.where(np.diff(tied_idx) > 1)[0] + 1
+    runs = np.split(tied_idx, splits)
+    best_run = max(
+        runs,
+        key=lambda run: (
+            float(candidates[run[-1]] - candidates[run[0]]),
+            -abs(0.5 * float(candidates[run[0]] + candidates[run[-1]]) - 0.50),
+        ),
+    )
+    tuned_threshold = 0.5 * float(candidates[best_run[0]] + candidates[best_run[-1]])
+    return float(np.clip(tuned_threshold, 1e-4, 1.0 - 1e-4))
+
+
+def fit_calibrated_classical_stage1(
+    X_train: np.ndarray,
+    y_train: np.ndarray,
+    random_state: int = RANDOM_STATE,
+) -> CalibratedClassifierCV:
+    """Fit a Platt-calibrated Logistic Regression Stage-1 pre-filter on training data."""
+    n_pos = int(np.sum(y_train == 1))
+    n_neg = int(np.sum(y_train == 0))
+    cv_splits = max(2, min(5, n_pos, n_neg))
+    cv = StratifiedKFold(n_splits=cv_splits, shuffle=True, random_state=random_state)
+
+    base_lr = LogisticRegression(
+        max_iter=1000,
+        class_weight="balanced",
+        random_state=random_state,
+    )
+    calibrated_clf = CalibratedClassifierCV(
+        estimator=base_lr,
+        method="sigmoid",
+        cv=cv,
+    )
+    calibrated_clf.fit(X_train, y_train)
+    return calibrated_clf
+
+
+def build_stage2_qsvm_scorer(
+    X_train: np.ndarray,
+    y_train: np.ndarray,
+    quantum_kernel: Callable[[np.ndarray, np.ndarray], float],
+    state_qnode: Callable[[np.ndarray], np.ndarray] | None,
+    kernel_mode: str = "auto",
+    reduction: str = "pca",
+    n_qubits: int = N_QUBITS,
+    shots: int | None = None,
+    device_name: str = "lightning.qubit",
+    random_state: int = RANDOM_STATE,
+) -> Callable[[np.ndarray], tuple[float, float]]:
+    """Fit cached Stage-2 4-qubit QSVM on training data and return a (prob, margin) scorer."""
+    backend_cfg = QuantumBackendConfig(
+        backend=device_name,
+        n_qubits=n_qubits,
+        shots=shots,
+        seed=random_state,
+    )
+    stage2_model = Stage2QuantumSVM(
+        reduction=reduction,
+        kernel_mode=kernel_mode,
+        backend_config=backend_cfg,
+        random_state=random_state,
+        quantum_kernel=quantum_kernel,
+        state_qnode=state_qnode,
+    ).fit(X_train, y_train)
+
+    def _score_single(x_sample: np.ndarray) -> tuple[float, float]:
+        x_2d = np.asarray(x_sample, dtype=float).reshape(1, -1)
+        probs, margins = stage2_model.predict_proba_and_margin(x_2d)
+        return float(probs[0]), float(margins[0])
+
+    return _score_single
+
+
+def score_with_fallback(
+    X: np.ndarray,
+    classical_stage1: Any,
+    qsvm_scorer: Callable[[np.ndarray], Any],
+    low_band: float = 0.20,
+    high_band: float = 0.80,
+    timeout_s: float = 2.0,
+    blend_weight: float = 0.5,
+    stage1_coef: np.ndarray | None = None,
+    feature_names: list[str] | None = None,
+    threshold: float | None = None,
+    shadow_mode: bool = False,
+) -> FallbackScoreResult:
+    """Wrap Stage-2 QSVM inference with a gray-zone band, timeout guard, and fallback.
+
+    Transactions whose calibrated Stage-1 classical probability falls outside
+    ``[low_band, high_band]`` take the fast classical path without invoking QSVM.
+    Transactions inside ``[low_band, high_band]`` are escalated to ``qsvm_scorer``
+    under a strict wall-clock ``timeout_s`` deadline; any timeout, exception, or
+    non-finite quantum score automatically falls back to the calibrated Stage-1
+    classical probability.
+    """
+    if not (0.0 <= low_band < high_band <= 1.0):
+        raise ValueError(
+            f"Expected 0.0 <= low_band < high_band <= 1.0; got [{low_band}, {high_band}]."
+        )
+    if timeout_s <= 0.0:
+        raise ValueError(f"timeout_s must be positive; got {timeout_s}.")
+    if not (0.0 <= blend_weight <= 1.0):
+        raise ValueError(f"blend_weight must be in [0.0, 1.0]; got {blend_weight}.")
+
+    X_arr = np.asarray(X, dtype=float)
+    if X_arr.ndim == 1:
+        X_arr = X_arr.reshape(1, -1)
+    n_samples = X_arr.shape[0]
+
+    has_stage1_model = hasattr(classical_stage1, "predict_proba")
+    precomputed_probs: np.ndarray | None = None
+    if not has_stage1_model:
+        precomputed_probs = np.asarray(classical_stage1, dtype=float).ravel()
+        if precomputed_probs.shape[0] != n_samples:
+            raise ValueError(
+                f"classical_stage1 probability length ({precomputed_probs.shape[0]}) "
+                f"does not match X sample count ({n_samples})."
+            )
+
+    y_prob = np.empty(n_samples, dtype=float)
+    classical_prob = np.empty(n_samples, dtype=float)
+    escalated_mask = np.zeros(n_samples, dtype=bool)
+    fallback_mask = np.zeros(n_samples, dtype=bool)
+    latencies_ms = np.empty(n_samples, dtype=float)
+    qsvm_decision_margins = np.full(n_samples, np.nan, dtype=float)
+    per_sample_reasons: list[list[str]] = []
+    fallback_reasons: list[str] = []
+
+    resolved_coef = (
+        np.asarray(stage1_coef, dtype=float).ravel()
+        if stage1_coef is not None
+        else extract_stage1_linear_coef(classical_stage1)
+    )
+
+    executor = ThreadPoolExecutor(max_workers=1)
+    try:
+        for idx in range(n_samples):
+            t_start = time.perf_counter()
+            x_row = X_arr[idx]
+
+            if has_stage1_model:
+                p_cls = float(classical_stage1.predict_proba(x_row.reshape(1, -1))[0, 1])
+            else:
+                assert precomputed_probs is not None
+                p_cls = float(precomputed_probs[idx])
+            p_cls = float(np.clip(p_cls, 0.0, 1.0))
+            classical_prob[idx] = p_cls
+
+            if low_band <= p_cls <= high_band:
+                escalated_mask[idx] = True
+                q_t0 = time.perf_counter()
+                future = executor.submit(qsvm_scorer, x_row)
+                try:
+                    raw_q = future.result(timeout=timeout_s)
+                    q_elapsed = time.perf_counter() - q_t0
+                    if q_elapsed > timeout_s:
+                        raise TimeoutError(
+                            f"Stage-2 QSVM exceeded timeout ({q_elapsed:.4f}s > {timeout_s:.4f}s)"
+                        )
+                    if isinstance(raw_q, tuple) and len(raw_q) == 2:
+                        p_q = float(raw_q[0])
+                        q_margin = float(raw_q[1])
+                    else:
+                        p_q = float(np.asarray(raw_q, dtype=float).ravel()[0])
+                        p_clip = float(np.clip(p_q, 1e-6, 1.0 - 1e-6))
+                        q_margin = float(np.log(p_clip / (1.0 - p_clip)))
+                    if not (np.isfinite(p_q) and np.isfinite(q_margin)):
+                        raise ValueError(
+                            f"Non-finite QSVM output: prob={p_q}, margin={q_margin}"
+                        )
+                    p_q = float(np.clip(p_q, 0.0, 1.0))
+                    qsvm_decision_margins[idx] = q_margin
+                    y_prob[idx] = (1.0 - blend_weight) * p_cls + blend_weight * p_q
+                except (FuturesTimeoutError, TimeoutError) as exc:
+                    fallback_mask[idx] = True
+                    y_prob[idx] = p_cls
+                    reason = f"sample={idx}:timeout({timeout_s:.3f}s)"
+                    fallback_reasons.append(reason)
+                    logger.warning(
+                        "Stage-2 QSVM timeout on sample %d (%s); falling back to calibrated classical p=%.4f",
+                        idx,
+                        exc,
+                        p_cls,
+                    )
+                    # Abandon hung worker thread without blocking and replace executor.
+                    executor.shutdown(wait=False, cancel_futures=True)
+                    executor = ThreadPoolExecutor(max_workers=1)
+                except Exception as exc:  # noqa: BLE001
+                    fallback_mask[idx] = True
+                    y_prob[idx] = p_cls
+                    reason = f"sample={idx}:exception({type(exc).__name__})"
+                    fallback_reasons.append(reason)
+                    logger.warning(
+                        "Stage-2 QSVM exception on sample %d (%s: %s); falling back to calibrated classical p=%.4f",
+                        idx,
+                        type(exc).__name__,
+                        exc,
+                        p_cls,
+                    )
+            else:
+                y_prob[idx] = p_cls
+
+            margin_val = (
+                float(qsvm_decision_margins[idx])
+                if np.isfinite(qsvm_decision_margins[idx])
+                else None
+            )
+            per_sample_reasons.append(
+                build_dispute_reason_codes(
+                    x_scaled=x_row,
+                    classical_prob=p_cls,
+                    low_band=low_band,
+                    high_band=high_band,
+                    escalated=bool(escalated_mask[idx]),
+                    fallback_used=bool(fallback_mask[idx]),
+                    stage1_coef=resolved_coef,
+                    feature_names=feature_names,
+                    qsvm_decision_margin=margin_val,
+                    fraud_prob=float(y_prob[idx]),
+                    threshold=threshold,
+                    shadow_mode=shadow_mode,
+                )
+            )
+            latencies_ms[idx] = (time.perf_counter() - t_start) * 1000.0
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+    escalated_count = int(np.sum(escalated_mask))
+    escalation_rate = float(np.mean(escalated_mask)) if n_samples > 0 else 0.0
+    fallback_count = int(np.sum(fallback_mask))
+    p95_latency_ms = float(np.percentile(latencies_ms, 95)) if n_samples > 0 else 0.0
+
+    return FallbackScoreResult(
+        y_prob=y_prob,
+        classical_prob=classical_prob,
+        escalated_mask=escalated_mask,
+        fallback_mask=fallback_mask,
+        latencies_ms=latencies_ms,
+        escalated_count=escalated_count,
+        escalation_rate=escalation_rate,
+        fallback_count=fallback_count,
+        p95_latency_ms=p95_latency_ms,
+        low_band=low_band,
+        high_band=high_band,
+        timeout_s=timeout_s,
+        fallback_reasons=fallback_reasons,
+        reason_codes=per_sample_reasons,
+        qsvm_decision_margins=qsvm_decision_margins,
+    )
+
+
+def compute_two_stage_oof_probabilities(
+    X_train: np.ndarray,
+    y_train: np.ndarray,
+    quantum_kernel: Callable[[np.ndarray, np.ndarray], float],
+    state_qnode: Callable[[np.ndarray], np.ndarray],
+    low_band: float = 0.20,
+    high_band: float = 0.80,
+    timeout_s: float = 2.0,
+    blend_weight: float = 0.5,
+    kernel_mode: str = "auto",
+    reduction: str = "pca",
+    n_splits: int = 5,
+    random_state: int = RANDOM_STATE,
+) -> np.ndarray:
+    """Compute stratified out-of-fold validation probabilities on the training split."""
+    n_pos = int(np.sum(y_train == 1))
+    n_neg = int(np.sum(y_train == 0))
+    resolved_splits = max(2, min(n_splits, n_pos, n_neg))
+
+    skf = StratifiedKFold(
+        n_splits=resolved_splits,
+        shuffle=True,
+        random_state=random_state,
+    )
+    oof_prob = np.zeros(len(y_train), dtype=float)
+
+    for fold_idx, (tr_idx, val_idx) in enumerate(skf.split(X_train, y_train)):
+        X_tr_fold, y_tr_fold = X_train[tr_idx], y_train[tr_idx]
+        X_val_fold = X_train[val_idx]
+
+        stage1_fold = fit_calibrated_classical_stage1(
+            X_tr_fold,
+            y_tr_fold,
+            random_state=random_state + fold_idx,
+        )
+        stage2_fold_scorer = build_stage2_qsvm_scorer(
+            X_tr_fold,
+            y_tr_fold,
+            quantum_kernel=quantum_kernel,
+            state_qnode=state_qnode,
+            kernel_mode=kernel_mode,
+            reduction=reduction,
+            random_state=random_state + fold_idx,
+        )
+        fold_res = score_with_fallback(
+            X_val_fold,
+            stage1_fold,
+            stage2_fold_scorer,
+            low_band=low_band,
+            high_band=high_band,
+            timeout_s=timeout_s,
+            blend_weight=blend_weight,
+        )
+        oof_prob[val_idx] = fold_res.y_prob
+
+    return oof_prob
+
+
+def run_guardrailed_two_stage(
+    X_train: np.ndarray,
+    y_train: np.ndarray,
+    X_test: np.ndarray,
+    y_test: np.ndarray,
+    fn_cost: float = 10.0,
+    fp_cost: float = 1.0,
+    low_band: float = 0.20,
+    high_band: float = 0.80,
+    timeout_s: float = 2.0,
+    blend_weight: float = 0.5,
+    n_layers: int = 2,
+    kernel_mode: str = "auto",
+    reduction: str = "pca",
+    device_name: str = "lightning.qubit",
+    oof_splits: int = 5,
+    random_state: int = RANDOM_STATE,
+) -> GuardrailBenchmarkResult:
+    """Fit calibrated Stage-1 + Stage-2 QSVM, tune threshold on OOF, and score test split."""
+    if reduction not in VALID_REDUCTION_MODES:
+        raise ValueError(
+            f"Unsupported reduction={reduction!r}; expected one of {VALID_REDUCTION_MODES}."
+        )
+    t0 = time.perf_counter()
+    _, _, state_qnode, quantum_kernel = build_quantum_kernel_components(
+        n_qubits=N_QUBITS,
+        n_layers=n_layers,
+        device_name=device_name,
+    )
+
+    oof_prob = compute_two_stage_oof_probabilities(
+        X_train=X_train,
+        y_train=y_train,
+        quantum_kernel=quantum_kernel,
+        state_qnode=state_qnode,
+        low_band=low_band,
+        high_band=high_band,
+        timeout_s=timeout_s,
+        blend_weight=blend_weight,
+        kernel_mode=kernel_mode,
+        reduction=reduction,
+        n_splits=oof_splits,
+        random_state=random_state,
+    )
+    tuned_threshold = tune_threshold_for_cost(
+        y_train,
+        oof_prob,
+        fn_cost=fn_cost,
+        fp_cost=fp_cost,
+    )
+    oof_default_cost = compute_expected_cost(
+        y_train, (oof_prob >= 0.50).astype(int), fn_cost=fn_cost, fp_cost=fp_cost
+    )
+    oof_tuned_cost = compute_expected_cost(
+        y_train, (oof_prob >= tuned_threshold).astype(int), fn_cost=fn_cost, fp_cost=fp_cost
+    )
+
+    stage1_clf = fit_calibrated_classical_stage1(
+        X_train,
+        y_train,
+        random_state=random_state,
+    )
+    stage2_scorer = build_stage2_qsvm_scorer(
+        X_train,
+        y_train,
+        quantum_kernel=quantum_kernel,
+        state_qnode=state_qnode,
+        kernel_mode=kernel_mode,
+        reduction=reduction,
+        random_state=random_state,
+    )
+
+    scoring = score_with_fallback(
+        X_test,
+        stage1_clf,
+        stage2_scorer,
+        low_band=low_band,
+        high_band=high_band,
+        timeout_s=timeout_s,
+        blend_weight=blend_weight,
+    )
+    runtime_s = time.perf_counter() - t0
+
+    y_pred_default = (scoring.y_prob >= 0.50).astype(int)
+    y_pred_tuned = (scoring.y_prob >= tuned_threshold).astype(int)
+
+    default_metrics = evaluate_model(
+        "Two-Stage Guardrailed (t=0.50)",
+        y_test,
+        y_pred_default,
+        scoring.y_prob,
+    )
+    tuned_metrics = evaluate_model(
+        f"Two-Stage Guardrailed (t={tuned_threshold:.4f})",
+        y_test,
+        y_pred_tuned,
+        scoring.y_prob,
+    )
+    default_cost = compute_expected_cost(
+        y_test, y_pred_default, fn_cost=fn_cost, fp_cost=fp_cost
+    )
+    tuned_cost = compute_expected_cost(
+        y_test, y_pred_tuned, fn_cost=fn_cost, fp_cost=fp_cost
+    )
+
+    logger.info(
+        "Field guardrails telemetry | tuned_threshold=%.4f | escalation_rate=%.4f (%d/%d) | "
+        "fallback_count=%d | p95_latency_ms=%.3f | default_0.50_cost=%.1f (F1=%.4f) | "
+        "cost_tuned_cost=%.1f (F1=%.4f)",
+        tuned_threshold,
+        scoring.escalation_rate,
+        scoring.escalated_count,
+        len(y_test),
+        scoring.fallback_count,
+        scoring.p95_latency_ms,
+        default_cost,
+        default_metrics.f1,
+        tuned_cost,
+        tuned_metrics.f1,
+    )
+
+    return GuardrailBenchmarkResult(
+        tuned_threshold=tuned_threshold,
+        fn_cost=fn_cost,
+        fp_cost=fp_cost,
+        oof_prob=oof_prob,
+        oof_default_cost=oof_default_cost,
+        oof_tuned_cost=oof_tuned_cost,
+        escalation_rate=scoring.escalation_rate,
+        escalated_count=scoring.escalated_count,
+        test_count=len(y_test),
+        fallback_count=scoring.fallback_count,
+        p95_latency_ms=scoring.p95_latency_ms,
+        low_band=low_band,
+        high_band=high_band,
+        timeout_s=timeout_s,
+        default_metrics=default_metrics,
+        tuned_metrics=tuned_metrics,
+        default_cost=default_cost,
+        tuned_cost=tuned_cost,
+        runtime_s=runtime_s,
+        scoring=scoring,
+    )
+
+
+def run_guardrail_self_checks() -> None:
+    """Verify cost tuning, gray-zone routing, timeout fallback, and exception fallback."""
+    rng = np.random.default_rng(RANDOM_STATE)
+    y_syn = np.array([0] * 90 + [1] * 10, dtype=int)
+    p_syn = np.concatenate([rng.uniform(0.01, 0.18, 90), rng.uniform(0.22, 0.45, 10)])
+    t_opt = tune_threshold_for_cost(y_syn, p_syn, fn_cost=10.0, fp_cost=1.0)
+    cost_050 = compute_expected_cost(y_syn, (p_syn >= 0.50).astype(int), 10.0, 1.0)
+    cost_opt = compute_expected_cost(y_syn, (p_syn >= t_opt).astype(int), 10.0, 1.0)
+    assert 0.18 <= t_opt <= 0.23, f"Expected threshold between 0.18 and 0.23, got {t_opt:.4f}"
+    assert cost_opt < cost_050, f"Expected tuned cost ({cost_opt}) < 0.50 cost ({cost_050})"
+
+    # Gray-zone + exception fallback check
+    X_dummy = np.zeros((4, 4), dtype=float)
+    cls_probs = np.array([0.05, 0.35, 0.65, 0.92], dtype=float)
+    calls: list[int] = []
+
+    def _flaky_qsvm(_x: np.ndarray) -> float:
+        calls.append(1)
+        if len(calls) == 2:
+            raise RuntimeError("Simulated QPU backend error")
+        return 0.85
+
+    res_exc = score_with_fallback(
+        X_dummy, cls_probs, _flaky_qsvm, low_band=0.20, high_band=0.80, timeout_s=2.0
+    )
+    assert len(calls) == 2, f"Expected exactly 2 gray-zone escalations, got {len(calls)}"
+    assert res_exc.escalated_count == 2
+    assert np.isclose(res_exc.escalation_rate, 0.50)
+    assert res_exc.fallback_count == 1
+    assert np.isclose(res_exc.y_prob[0], 0.05)
+    assert np.isclose(res_exc.y_prob[1], 0.5 * 0.35 + 0.5 * 0.85)
+    assert np.isclose(res_exc.y_prob[2], 0.65)  # exception -> classical fallback
+    assert np.isclose(res_exc.y_prob[3], 0.92)
+    assert len(res_exc.reason_codes) == 4
+    assert any("STAGE1_TOP1_" in c for c in res_exc.reason_codes[0])
+    assert any("qsvm_decision_margin=" in c for c in res_exc.reason_codes[1])
+    assert not any("qsvm_decision_margin=" in c for c in res_exc.reason_codes[2])
+
+    # Timeout fallback check (strict deadline without blocking caller)
+    def _slow_qsvm(_x: np.ndarray) -> float:
+        time.sleep(0.25)
+        return 0.99
+
+    t0 = time.perf_counter()
+    res_to = score_with_fallback(
+        np.zeros((2, 4), dtype=float),
+        np.array([0.10, 0.45], dtype=float),
+        _slow_qsvm,
+        low_band=0.20,
+        high_band=0.80,
+        timeout_s=0.05,
+    )
+    wall = time.perf_counter() - t0
+    assert res_to.escalated_count == 1
+    assert res_to.fallback_count == 1
+    assert np.isclose(res_to.y_prob[1], 0.45)
+    assert wall < 0.20, f"Timeout guard blocked too long ({wall:.3f}s)"
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Field guardrails (OOF cost threshold tuning + Stage-2 QSVM fallback)."
+    )
+    parser.add_argument("--smoke-test", action="store_true", help="Run fast guardrail assertions.")
+    parser.add_argument("--train-samples", type=int, default=350)
+    parser.add_argument("--test-samples", type=int, default=150)
+    parser.add_argument("--fn-cost", type=float, default=10.0)
+    parser.add_argument("--fp-cost", type=float, default=1.0)
+    parser.add_argument("--low-band", type=float, default=0.20)
+    parser.add_argument("--high-band", type=float, default=0.80)
+    parser.add_argument("--timeout-s", type=float, default=2.0)
+    parser.add_argument("--reduction", choices=list(VALID_REDUCTION_MODES), default="pca")
+    args = parser.parse_args()
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s | %(name)s | %(levelname)s | %(message)s",
+    )
+
+    run_guardrail_self_checks()
+    if args.smoke_test:
+        print("Field guardrail self-checks : PASSED (cost tuning, gray-zone, timeout, exception fallback)")
+        return
+
+    X, y, _ = load_fraud_dataset(data_path=DEFAULT_DATA_PATH, random_state=RANDOM_STATE)
+    X_tr_full, X_te_full, y_tr_full, y_te_full, _ = prepare_stratified_splits(
+        X, y, test_size=0.2, random_state=RANDOM_STATE
+    )
+    min_tr_pos = max(4, int(round(0.06 * args.train_samples)))
+    min_te_pos = max(2, int(round(0.06 * args.test_samples)))
+    X_tr, y_tr = select_stratified_subset(
+        X_tr_full, y_tr_full, args.train_samples, min_positives=min_tr_pos, random_state=RANDOM_STATE
+    )
+    X_te, y_te = select_stratified_subset(
+        X_te_full, y_te_full, args.test_samples, min_positives=min_te_pos, random_state=RANDOM_STATE + 1
+    )
+
+    res = run_guardrailed_two_stage(
+        X_tr,
+        y_tr,
+        X_te,
+        y_te,
+        fn_cost=args.fn_cost,
+        fp_cost=args.fp_cost,
+        low_band=args.low_band,
+        high_band=args.high_band,
+        timeout_s=args.timeout_s,
+        reduction=args.reduction,
+    )
+    print(f"tuned_threshold : {res.tuned_threshold:.4f}")
+    print(f"escalation_rate : {res.escalation_rate:.4f} ({res.escalated_count}/{res.test_count})")
+    print(f"fallback_count  : {res.fallback_count}")
+    print(f"p95_latency_ms  : {res.p95_latency_ms:.3f}")
+
+
+if __name__ == "__main__":
+    main()

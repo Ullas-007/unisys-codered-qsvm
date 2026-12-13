@@ -1,0 +1,12 @@
+numpy>=2.0.0
+pandas>=2.2.0
+scikit-learn>=1.5.0
+scipy>=1.13.0
+matplotlib>=3.9.0
+pennylane>=0.40.0
+pennylane-lightning>=0.40.0
+joblib>=1.4.0
+fastapi>=0.115.0
+uvicorn>=0.30.0
+httpx>=0.27.0
+pytest>=8.0.0
