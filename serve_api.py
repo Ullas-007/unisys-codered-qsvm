@@ -19,6 +19,7 @@ import copy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import partial
+import io
 import json
 import logging
 import math
@@ -28,21 +29,32 @@ import queue
 import re
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 import joblib
 import numpy as np
+import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from sklearn.decomposition import PCA
 from sklearn.feature_selection import SelectKBest, mutual_info_classif
+from sklearn.metrics import (
+    average_precision_score,
+    confusion_matrix,
+    f1_score,
+    precision_score,
+    recall_score,
+    roc_auc_score,
+)
 from sklearn.preprocessing import RobustScaler
 import uvicorn
 
 from data_and_baselines import (
     DEFAULT_DATA_PATH,
     RANDOM_STATE,
+    generate_synthetic_fraud_dataset,
     load_fraud_dataset,
     prepare_stratified_splits,
 )
@@ -50,6 +62,7 @@ from field_guardrails import (
     VALID_STAGE1_MODELS,
     CircuitBreaker,
     SoftVotingEnsemble,
+    build_stage2_qsvm_scorer,
     compute_two_stage_oof_probabilities,
     fit_calibrated_classical_stage1,
     score_with_fallback,
@@ -1081,6 +1094,569 @@ def _build_reason_codes(
     return codes
 
 
+class ExperimentRequest(BaseModel):
+    """Payload for running a custom train/test split experiment on a built-in dataset."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    dataset_source: Literal["default", "synthetic"] = "default"
+    target_col: str = "Class"
+    test_ratio: float = Field(default=0.2, ge=0.1, le=0.4)
+    train_samples: int = Field(default=350, ge=20, le=2000)
+    test_samples: int = Field(default=150, ge=10, le=5000)
+    reduction: Literal["pca", "mutual_info"] = "pca"
+
+
+def _compute_metrics_row(
+    model_name: str,
+    short: str,
+    y_true: np.ndarray,
+    y_prob: np.ndarray,
+    threshold: float,
+    runtime_s: float,
+    fn_cost: float = 10.0,
+    fp_cost: float = 1.0,
+    escalation_rate: float | None = None,
+    fallback_count: int | None = None,
+    p95_latency_ms: float | None = None,
+) -> dict[str, Any]:
+    y_pred = (y_prob >= threshold).astype(int)
+    tn, fp, fn, tp = confusion_matrix(y_true, y_pred, labels=[0, 1]).ravel()
+    roc_auc = (
+        float(roc_auc_score(y_true, y_prob))
+        if len(np.unique(y_true)) == 2
+        else 0.0
+    )
+    pr_auc = (
+        float(average_precision_score(y_true, y_prob))
+        if len(np.unique(y_true)) == 2
+        else 0.0
+    )
+    return {
+        "model": model_name,
+        "short": short,
+        "tp": int(tp),
+        "tn": int(tn),
+        "fp": int(fp),
+        "fn": int(fn),
+        "precision": round(float(precision_score(y_true, y_pred, zero_division=0)), 4),
+        "recall": round(float(recall_score(y_true, y_pred, zero_division=0)), 4),
+        "f1": round(float(f1_score(y_true, y_pred, zero_division=0)), 4),
+        "rocAuc": round(roc_auc, 4),
+        "prAuc": round(pr_auc, 4),
+        "runtime_s": round(float(runtime_s), 4),
+        "threshold": round(float(threshold), 4),
+        "expectedCost": round(float(fn_cost * fn + fp_cost * fp), 1),
+        "escalationRate": None if escalation_rate is None else round(float(escalation_rate), 4),
+        "fallbackCount": fallback_count,
+        "p95LatencyMs": None if p95_latency_ms is None else round(float(p95_latency_ms), 3),
+    }
+
+
+def _run_hqnn_for_split(
+    X_train_sub: np.ndarray,
+    y_train_arr: np.ndarray,
+    X_test_sub: np.ndarray,
+    y_test_arr: np.ndarray,
+    reduction: Literal["pca", "mutual_info"],
+    lr_clf: Any,
+    lr_row: dict[str, Any],
+    xgb_clf: Any,
+    xgb_row: dict[str, Any],
+    vote_clf: Any,
+    vote_row: dict[str, Any],
+    low_band: float = 0.20,
+    high_band: float = 0.80,
+    timeout_s: float = 2.0,
+    fn_cost: float = 10.0,
+    fp_cost: float = 1.0,
+    w_lr: float = 0.25,
+    w_xgb: float = 0.75,
+    oof_splits: int = 5,
+    blend_weight: float = 0.5,
+) -> list[dict[str, Any]]:
+    """Train 4-qubit HQNN and evaluate the 6-row HQNN benchmark table on the same split."""
+    from sklearn.model_selection import StratifiedKFold
+    from hqnn_fraud.hqnn_fraud import HybridQuantumClassifier
+
+    t_hqnn0 = time.perf_counter()
+    hqnn_clf = HybridQuantumClassifier(
+        n_qubits=N_QUBITS,
+        n_layers=2,
+        reduction=reduction,
+        device_name="lightning.qubit",
+        random_state=RANDOM_STATE,
+        learning_rate=0.02,
+        epochs=25,
+        batch_size=32,
+    )
+    hqnn_clf.fit(X_train_sub, y_train_arr)
+    hqnn_fit_s = time.perf_counter() - t_hqnn0
+
+    def _hqnn_stage2_scorer(x_row: np.ndarray) -> float:
+        return float(hqnn_clf.predict_proba(x_row.reshape(1, -1))[0, 1])
+
+    hqnn_train_prob = hqnn_clf.predict_proba(X_train_sub)[:, 1]
+    skf = StratifiedKFold(n_splits=oof_splits, shuffle=True, random_state=RANDOM_STATE)
+
+    def _compute_hqnn_oof(stage1_model: str) -> np.ndarray:
+        oof_cls = np.empty(len(y_train_arr), dtype=float)
+        for tr_idx, val_idx in skf.split(X_train_sub, y_train_arr):
+            fold_clf = fit_calibrated_classical_stage1(
+                X_train_sub[tr_idx],
+                y_train_arr[tr_idx],
+                random_state=RANDOM_STATE,
+                stage1_model=stage1_model,
+                w_lr=w_lr,
+                w_xgb=w_xgb,
+            )
+            oof_cls[val_idx] = fold_clf.predict_proba(X_train_sub[val_idx])[:, 1]
+        in_band = (oof_cls >= low_band) & (oof_cls <= high_band)
+        blended = oof_cls.copy()
+        blended[in_band] = (1.0 - blend_weight) * oof_cls[in_band] + blend_weight * hqnn_train_prob[in_band]
+        return blended
+
+    hqnn_results: list[dict[str, Any]] = [lr_row]
+
+    # Two-Stage (LR + HQNN)
+    t0 = time.perf_counter()
+    lr_oof_h = _compute_hqnn_oof("logreg")
+    lr_t_h = tune_threshold_for_cost(y_train_arr, lr_oof_h, fn_cost=fn_cost, fp_cost=fp_cost)
+    lr_ts_h = score_with_fallback(
+        X_test_sub,
+        lr_clf,
+        _hqnn_stage2_scorer,
+        low_band=low_band,
+        high_band=high_band,
+        timeout_s=timeout_s,
+        blend_weight=blend_weight,
+    )
+    hqnn_results.append(
+        _compute_metrics_row(
+            "Two-Stage (LR + HQNN)",
+            "LR+HQNN",
+            y_test_arr,
+            lr_ts_h.y_prob,
+            threshold=lr_t_h,
+            runtime_s=(time.perf_counter() - t0) + hqnn_fit_s,
+            fn_cost=fn_cost,
+            fp_cost=fp_cost,
+            escalation_rate=lr_ts_h.escalation_rate,
+            fallback_count=lr_ts_h.fallback_count,
+            p95_latency_ms=lr_ts_h.p95_latency_ms,
+        )
+    )
+
+    hqnn_results.append(xgb_row)
+
+    # Two-Stage (XGBoost + HQNN)
+    t0 = time.perf_counter()
+    xgb_oof_h = _compute_hqnn_oof("xgboost")
+    xgb_t_h = tune_threshold_for_cost(y_train_arr, xgb_oof_h, fn_cost=fn_cost, fp_cost=fp_cost)
+    xgb_ts_h = score_with_fallback(
+        X_test_sub,
+        xgb_clf,
+        _hqnn_stage2_scorer,
+        low_band=low_band,
+        high_band=high_band,
+        timeout_s=timeout_s,
+        blend_weight=blend_weight,
+    )
+    hqnn_results.append(
+        _compute_metrics_row(
+            "Two-Stage (XGBoost + HQNN)",
+            "XGB+HQNN",
+            y_test_arr,
+            xgb_ts_h.y_prob,
+            threshold=xgb_t_h,
+            runtime_s=(time.perf_counter() - t0) + hqnn_fit_s,
+            fn_cost=fn_cost,
+            fp_cost=fp_cost,
+            escalation_rate=xgb_ts_h.escalation_rate,
+            fallback_count=xgb_ts_h.fallback_count,
+            p95_latency_ms=xgb_ts_h.p95_latency_ms,
+        )
+    )
+
+    hqnn_results.append(vote_row)
+
+    # Two-Stage (Soft Voting + HQNN)
+    t0 = time.perf_counter()
+    vote_oof_h = _compute_hqnn_oof("soft_voting")
+    vote_t_h = tune_threshold_for_cost(y_train_arr, vote_oof_h, fn_cost=fn_cost, fp_cost=fp_cost)
+    vote_ts_h = score_with_fallback(
+        X_test_sub,
+        vote_clf,
+        _hqnn_stage2_scorer,
+        low_band=low_band,
+        high_band=high_band,
+        timeout_s=timeout_s,
+        blend_weight=blend_weight,
+    )
+    hqnn_results.append(
+        _compute_metrics_row(
+            "Two-Stage (Soft Voting + HQNN)",
+            "Vote+HQNN",
+            y_test_arr,
+            vote_ts_h.y_prob,
+            threshold=vote_t_h,
+            runtime_s=(time.perf_counter() - t0) + hqnn_fit_s,
+            fn_cost=fn_cost,
+            fp_cost=fp_cost,
+            escalation_rate=vote_ts_h.escalation_rate,
+            fallback_count=vote_ts_h.fallback_count,
+            p95_latency_ms=vote_ts_h.p95_latency_ms,
+        )
+    )
+
+    return hqnn_results
+
+
+def _run_custom_experiment(
+    df: pd.DataFrame,
+    source_label: str,
+    target_col: str,
+    test_ratio: float,
+    train_samples: int,
+    test_samples: int,
+    reduction: Literal["pca", "mutual_info"],
+    low_band: float = 0.20,
+    high_band: float = 0.80,
+    timeout_s: float = 2.0,
+    fn_cost: float = 10.0,
+    fp_cost: float = 1.0,
+    w_lr: float = 0.25,
+    w_xgb: float = 0.75,
+) -> dict[str, Any]:
+    if target_col not in df.columns:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Target column {target_col!r} not found. Available columns: {list(df.columns)[:20]}",
+        )
+
+    y_raw = df[target_col].dropna()
+    unique_vals = set(pd.unique(y_raw))
+    if not unique_vals.issubset({0, 1, 0.0, 1.0}) or len({int(v) for v in unique_vals}) < 2:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Target column {target_col!r} must be binary with both 0 and 1 classes present.",
+        )
+
+    valid_idx = y_raw.index
+    y = y_raw.astype(int)
+    X_raw = df.loc[valid_idx].drop(columns=[target_col]).select_dtypes(include=[np.number])
+    if X_raw.shape[1] < N_QUBITS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Dataset must have at least {N_QUBITS} numeric feature columns; got {X_raw.shape[1]}.",
+        )
+
+    X = X_raw.replace([np.inf, -np.inf], np.nan)
+    medians = X.median().fillna(0.0)
+    X = X.fillna(medians)
+    feature_names = list(X.columns)
+
+    try:
+        X_train_pool, X_test_pool, y_train_pool, y_test_pool, _ = prepare_stratified_splits(
+            X, y, test_size=test_ratio, random_state=RANDOM_STATE
+        )
+
+        n_train = min(int(train_samples), len(X_train_pool))
+        n_test = min(int(test_samples), len(X_test_pool))
+        min_train_pos = max(4, int(round(0.06 * n_train)))
+        min_test_pos = max(2, int(round(0.06 * n_test)))
+        X_train_sub, y_train_sub = select_stratified_subset(
+            X_train_pool, y_train_pool, n_samples=n_train, min_positives=min_train_pos, random_state=RANDOM_STATE
+        )
+        X_test_sub, y_test_sub = select_stratified_subset(
+            X_test_pool, y_test_pool, n_samples=n_test, min_positives=min_test_pos, random_state=RANDOM_STATE + 1
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid split configuration: {exc}") from exc
+
+    y_train_arr = np.asarray(y_train_sub, dtype=int)
+    y_test_arr = np.asarray(y_test_sub, dtype=int)
+
+    # Describe both 4D reducers fitted strictly on X_train_sub.
+    pca_preview = PCA(n_components=N_QUBITS, random_state=RANDOM_STATE).fit(X_train_sub)
+    pca_var = float(np.sum(pca_preview.explained_variance_ratio_) * 100.0)
+    mi_preview = SelectKBest(mutual_info_classif, k=N_QUBITS).fit(X_train_sub, y_train_arr)
+    mi_indices = np.argsort(mi_preview.scores_)[::-1][:N_QUBITS]
+    mi_top_names = ",".join(feature_names[int(i)] for i in sorted(mi_indices))
+
+    _, _, state_qnode, quantum_kernel = build_quantum_kernel_components(
+        n_qubits=N_QUBITS,
+        n_layers=2,
+        device_name="lightning.qubit",
+    )
+
+    t_qsvm0 = time.perf_counter()
+    stage2_scorer = build_stage2_qsvm_scorer(
+        X_train_sub,
+        y_train_arr,
+        quantum_kernel=quantum_kernel,
+        state_qnode=state_qnode,
+        kernel_mode="auto",
+        reduction=reduction,
+        random_state=RANDOM_STATE,
+    )
+    qsvm_fit_s = time.perf_counter() - t_qsvm0
+
+    def _measure_p95_ms(clf: Any) -> float:
+        lats = []
+        for idx in range(len(X_test_sub)):
+            ts = time.perf_counter()
+            clf.predict_proba(X_test_sub[idx : idx + 1])
+            lats.append((time.perf_counter() - ts) * 1000.0)
+        return float(np.percentile(lats, 95)) if lats else 0.0
+
+    results: list[dict[str, Any]] = []
+
+    # 1. Logistic Regression (Calibrated)
+    t0 = time.perf_counter()
+    lr_clf = fit_calibrated_classical_stage1(
+        X_train_sub, y_train_arr, random_state=RANDOM_STATE, stage1_model="logreg"
+    )
+    lr_prob = lr_clf.predict_proba(X_test_sub)[:, 1]
+    lr_runtime = time.perf_counter() - t0
+    lr_lat = _measure_p95_ms(lr_clf)
+    results.append(
+        _compute_metrics_row(
+            "Logistic Regression (Calibrated)",
+            "LR",
+            y_test_arr,
+            lr_prob,
+            threshold=0.5,
+            runtime_s=lr_runtime,
+            fn_cost=fn_cost,
+            fp_cost=fp_cost,
+            escalation_rate=0.0,
+            fallback_count=0,
+            p95_latency_ms=lr_lat,
+        )
+    )
+
+    # 2. Two-Stage (LR + QSVM)
+    oof_splits = max(2, min(5, int(np.min(np.bincount(y_train_arr)))))
+    t0 = time.perf_counter()
+    lr_oof = compute_two_stage_oof_probabilities(
+        X_train=X_train_sub,
+        y_train=y_train_arr,
+        quantum_kernel=quantum_kernel,
+        state_qnode=state_qnode,
+        low_band=low_band,
+        high_band=high_band,
+        timeout_s=timeout_s,
+        reduction=reduction,
+        stage1_model="logreg",
+        n_splits=oof_splits,
+        random_state=RANDOM_STATE,
+    )
+    lr_t = tune_threshold_for_cost(y_train_arr, lr_oof, fn_cost=fn_cost, fp_cost=fp_cost)
+    lr_ts = score_with_fallback(
+        X_test_sub, lr_clf, stage2_scorer, low_band=low_band, high_band=high_band, timeout_s=timeout_s
+    )
+    lr_ts_runtime = (time.perf_counter() - t0) + qsvm_fit_s
+    results.append(
+        _compute_metrics_row(
+            "Two-Stage (LR + QSVM)",
+            "LR+QSVM",
+            y_test_arr,
+            lr_ts.y_prob,
+            threshold=lr_t,
+            runtime_s=lr_ts_runtime,
+            fn_cost=fn_cost,
+            fp_cost=fp_cost,
+            escalation_rate=lr_ts.escalation_rate,
+            fallback_count=lr_ts.fallback_count,
+            p95_latency_ms=lr_ts.p95_latency_ms,
+        )
+    )
+
+    # 3. XGBoost (Calibrated)
+    t0 = time.perf_counter()
+    xgb_clf = fit_calibrated_classical_stage1(
+        X_train_sub, y_train_arr, random_state=RANDOM_STATE, stage1_model="xgboost"
+    )
+    xgb_prob = xgb_clf.predict_proba(X_test_sub)[:, 1]
+    xgb_runtime = time.perf_counter() - t0
+    xgb_lat = _measure_p95_ms(xgb_clf)
+    results.append(
+        _compute_metrics_row(
+            "XGBoost (Calibrated)",
+            "XGB",
+            y_test_arr,
+            xgb_prob,
+            threshold=0.5,
+            runtime_s=xgb_runtime,
+            fn_cost=fn_cost,
+            fp_cost=fp_cost,
+            escalation_rate=0.0,
+            fallback_count=0,
+            p95_latency_ms=xgb_lat,
+        )
+    )
+
+    # 4. Two-Stage (XGBoost + QSVM)
+    t0 = time.perf_counter()
+    xgb_oof = compute_two_stage_oof_probabilities(
+        X_train=X_train_sub,
+        y_train=y_train_arr,
+        quantum_kernel=quantum_kernel,
+        state_qnode=state_qnode,
+        low_band=low_band,
+        high_band=high_band,
+        timeout_s=timeout_s,
+        reduction=reduction,
+        stage1_model="xgboost",
+        n_splits=oof_splits,
+        random_state=RANDOM_STATE,
+    )
+    xgb_t = tune_threshold_for_cost(y_train_arr, xgb_oof, fn_cost=fn_cost, fp_cost=fp_cost)
+    xgb_ts = score_with_fallback(
+        X_test_sub, xgb_clf, stage2_scorer, low_band=low_band, high_band=high_band, timeout_s=timeout_s
+    )
+    xgb_ts_runtime = (time.perf_counter() - t0) + qsvm_fit_s
+    results.append(
+        _compute_metrics_row(
+            "Two-Stage (XGBoost + QSVM)",
+            "XGB+QSVM",
+            y_test_arr,
+            xgb_ts.y_prob,
+            threshold=xgb_t,
+            runtime_s=xgb_ts_runtime,
+            fn_cost=fn_cost,
+            fp_cost=fp_cost,
+            escalation_rate=xgb_ts.escalation_rate,
+            fallback_count=xgb_ts.fallback_count,
+            p95_latency_ms=xgb_ts.p95_latency_ms,
+        )
+    )
+
+    # 5. Soft Voting (LR 0.25 + XGB 0.75)
+    t0 = time.perf_counter()
+    vote_clf = SoftVotingEnsemble(lr_clf, xgb_clf, w_lr=w_lr, w_xgb=w_xgb)
+    vote_prob = vote_clf.predict_proba(X_test_sub)[:, 1]
+    vote_runtime = time.perf_counter() - t0 + lr_runtime + xgb_runtime
+    vote_lat = _measure_p95_ms(vote_clf)
+    results.append(
+        _compute_metrics_row(
+            f"Soft Voting (LR {w_lr:.2f} + XGB {w_xgb:.2f})",
+            "Voting",
+            y_test_arr,
+            vote_prob,
+            threshold=0.5,
+            runtime_s=vote_runtime,
+            fn_cost=fn_cost,
+            fp_cost=fp_cost,
+            escalation_rate=0.0,
+            fallback_count=0,
+            p95_latency_ms=vote_lat,
+        )
+    )
+
+    # 6. Two-Stage (Soft Voting + QSVM)
+    t0 = time.perf_counter()
+    vote_oof = compute_two_stage_oof_probabilities(
+        X_train=X_train_sub,
+        y_train=y_train_arr,
+        quantum_kernel=quantum_kernel,
+        state_qnode=state_qnode,
+        low_band=low_band,
+        high_band=high_band,
+        timeout_s=timeout_s,
+        reduction=reduction,
+        stage1_model="soft_voting",
+        w_lr=w_lr,
+        w_xgb=w_xgb,
+        n_splits=oof_splits,
+        random_state=RANDOM_STATE,
+    )
+    vote_t = tune_threshold_for_cost(y_train_arr, vote_oof, fn_cost=fn_cost, fp_cost=fp_cost)
+    vote_ts = score_with_fallback(
+        X_test_sub, vote_clf, stage2_scorer, low_band=low_band, high_band=high_band, timeout_s=timeout_s
+    )
+    vote_ts_runtime = (time.perf_counter() - t0) + qsvm_fit_s
+    results.append(
+        _compute_metrics_row(
+            "Two-Stage (Soft Voting + QSVM)",
+            "Vote+QSVM",
+            y_test_arr,
+            vote_ts.y_prob,
+            threshold=vote_t,
+            runtime_s=vote_ts_runtime,
+            fn_cost=fn_cost,
+            fp_cost=fp_cost,
+            escalation_rate=vote_ts.escalation_rate,
+            fallback_count=vote_ts.fallback_count,
+            p95_latency_ms=vote_ts.p95_latency_ms,
+        )
+    )
+
+    hqnn_results = _run_hqnn_for_split(
+        X_train_sub=X_train_sub,
+        y_train_arr=y_train_arr,
+        X_test_sub=X_test_sub,
+        y_test_arr=y_test_arr,
+        reduction=reduction,
+        lr_clf=lr_clf,
+        lr_row=results[0],
+        xgb_clf=xgb_clf,
+        xgb_row=results[2],
+        vote_clf=vote_clf,
+        vote_row=results[4],
+        low_band=low_band,
+        high_band=high_band,
+        timeout_s=timeout_s,
+        fn_cost=fn_cost,
+        fp_cost=fp_cost,
+        w_lr=w_lr,
+        w_xgb=w_xgb,
+        oof_splits=oof_splits,
+    )
+
+    total_rows = int(len(y))
+    total_fraud = int(y.sum())
+    escalated_count = int(round(vote_ts.escalation_rate * len(y_test_arr)))
+
+    return {
+        "dataset_summary": {
+            "source": source_label,
+            "total_rows": total_rows,
+            "n_features": len(feature_names),
+            "total_fraud": total_fraud,
+            "fraud_pct": round(100.0 * total_fraud / max(1, total_rows), 3),
+            "train_pool": int(len(X_train_pool)),
+            "test_pool": int(len(X_test_pool)),
+            "train_samples": int(len(y_train_arr)),
+            "train_fraud": int(y_train_arr.sum()),
+            "test_samples": int(len(y_test_arr)),
+            "test_fraud": int(y_test_arr.sum()),
+            "test_ratio": round(float(test_ratio), 2),
+        },
+        "guardrail": {
+            "tuned_threshold": round(float(vote_t), 4),
+            "escalation_rate": round(float(vote_ts.escalation_rate), 4),
+            "escalated_count": escalated_count,
+            "test_count": int(len(y_test_arr)),
+            "fallback_count": int(vote_ts.fallback_count),
+            "p95_latency_ms": round(float(vote_ts.p95_latency_ms), 3),
+            "low_band": low_band,
+            "high_band": high_band,
+            "fn_cost": fn_cost,
+            "fp_cost": fp_cost,
+        },
+        "reduction_detail": {
+            "active_mode": reduction,
+            "pca": f"PCA({N_QUBITS}) var={pca_var:.2f}%",
+            "mutual_info": f"SelectKBest(k={N_QUBITS}): {mi_top_names}",
+        },
+        "results": results,
+        "hqnn_results": hqnn_results,
+    }
+
+
+
 def create_app(
     artifact_path: Path | None = None,
     shadow_audit_path: Path | None = None,
@@ -1392,6 +1968,57 @@ def create_app(
         if tx_id:
             idem_store.put(tx_id, batch_resp.model_dump())
         return batch_resp
+
+    @app_instance.post("/experiment")
+    def experiment_endpoint(req: ExperimentRequest) -> dict[str, Any]:
+        if req.dataset_source == "synthetic":
+            df = generate_synthetic_fraud_dataset(random_state=RANDOM_STATE)
+            source_label = "synthetic (25k)"
+        else:
+            if DEFAULT_DATA_PATH.is_file():
+                df = pd.read_csv(DEFAULT_DATA_PATH)
+                source_label = "data/creditcard.csv"
+            else:
+                df = generate_synthetic_fraud_dataset(random_state=RANDOM_STATE)
+                source_label = "synthetic fallback (25k)"
+        return _run_custom_experiment(
+            df=df,
+            source_label=source_label,
+            target_col=req.target_col,
+            test_ratio=req.test_ratio,
+            train_samples=req.train_samples,
+            test_samples=req.test_samples,
+            reduction=req.reduction,
+        )
+
+    @app_instance.post("/experiment/upload")
+    async def experiment_upload_endpoint(
+        request: Request,
+        filename: str = Query(default="uploaded.csv"),
+        target_col: str = Query(default="Class"),
+        test_ratio: float = Query(default=0.2, ge=0.1, le=0.4),
+        train_samples: int = Query(default=350, ge=20, le=2000),
+        test_samples: int = Query(default=150, ge=10, le=5000),
+        reduction: Literal["pca", "mutual_info"] = Query(default="pca"),
+    ) -> dict[str, Any]:
+        raw_bytes = await request.body()
+        if not raw_bytes:
+            raise HTTPException(status_code=400, detail="Uploaded CSV body is empty.")
+        try:
+            df = pd.read_csv(io.BytesIO(raw_bytes))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Could not parse CSV: {exc}") from exc
+        if df.empty:
+            raise HTTPException(status_code=400, detail="Uploaded CSV contains no rows.")
+        return _run_custom_experiment(
+            df=df,
+            source_label=filename,
+            target_col=target_col,
+            test_ratio=test_ratio,
+            train_samples=train_samples,
+            test_samples=test_samples,
+            reduction=reduction,
+        )
 
     return app_instance
 

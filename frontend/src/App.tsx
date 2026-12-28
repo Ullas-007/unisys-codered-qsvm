@@ -1,10 +1,12 @@
-import { useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, useState } from 'react'
+import BackgroundBoundary from './components/BackgroundBoundary'
 import Benchmarks from './components/Benchmarks'
 import Dashboard from './components/Dashboard'
 import { type ExperimentState } from './components/ExperimentPanel'
 import NavBar, { type Tab } from './components/NavBar'
-import ScorePanel from './components/ScorePanel'
-import { modelResults } from './data/results'
+import { hqnnModelResults, modelResults } from './data/results'
+
+const ShaderBackground = lazy(() => import('./components/ShaderBackground'))
 
 export interface HealthState {
   online: boolean
@@ -26,16 +28,16 @@ const DEFAULT_EXPERIMENT: ExperimentState = {
     train_samples: 350,
     train_fraud: 21,
     test_samples: 150,
-    test_fraud: 9,
+    test_fraud: 45,
     test_ratio: 0.2,
   },
   guardrail: {
-    tuned_threshold: 0.151,
+    tuned_threshold: 0.073,
     escalation_rate: 0.04,
     escalated_count: 6,
     test_count: 150,
     fallback_count: 0,
-    p95_latency_ms: 0.0615,
+    p95_latency_ms: 15.621,
     low_band: 0.2,
     high_band: 0.8,
     fn_cost: 10.0,
@@ -47,6 +49,7 @@ const DEFAULT_EXPERIMENT: ExperimentState = {
     mutual_info: 'SelectKBest(k=4): V10,V12,V14,V17',
   },
   results: modelResults,
+  hqnnResults: hqnnModelResults,
 }
 
 export default function App() {
@@ -83,10 +86,28 @@ export default function App() {
     }
   }, [])
 
+  useEffect(() => {
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
+    const onMove = (e: PointerEvent) => {
+      const s = document.documentElement.style
+      s.setProperty('--mx', `${e.clientX}px`)
+      s.setProperty('--my', `${e.clientY}px`)
+    }
+    window.addEventListener('pointermove', onMove)
+    return () => window.removeEventListener('pointermove', onMove)
+  }, [])
+
   return (
-    <div className="min-h-screen bg-[#fafafa] text-[#09090b]">
+    <div className="relative min-h-screen text-white">
+      <BackgroundBoundary>
+        <Suspense fallback={null}>
+          <ShaderBackground tab={tab} />
+        </Suspense>
+      </BackgroundBoundary>
+      <div className="fs-glow" aria-hidden="true" />
       <NavBar active={tab} onChange={setTab} health={health} />
-      <main className="mx-auto max-w-[1200px] px-6 py-12">
+      <main className="relative z-10 mx-auto max-w-[1440px] px-6 py-12">
+        <div key={tab} className="fs-enter">
         {tab === 'overview' && (
           <Dashboard
             experiment={experiment}
@@ -94,7 +115,6 @@ export default function App() {
             onReset={() => setExperiment(DEFAULT_EXPERIMENT)}
           />
         )}
-        {tab === 'score' && <ScorePanel />}
         {tab === 'benchmarks' && (
           <Benchmarks
             experiment={experiment}
@@ -102,6 +122,7 @@ export default function App() {
             onReset={() => setExperiment(DEFAULT_EXPERIMENT)}
           />
         )}
+        </div>
       </main>
     </div>
   )

@@ -1,6 +1,6 @@
 import type { HealthState } from '../App'
 
-export type Tab = 'overview' | 'score' | 'benchmarks'
+export type Tab = 'overview' | 'benchmarks'
 
 interface Props {
   active: Tab
@@ -10,14 +10,13 @@ interface Props {
 
 const tabs: { id: Tab; label: string }[] = [
   { id: 'overview', label: 'Overview' },
-  { id: 'score', label: 'Score' },
   { id: 'benchmarks', label: 'Benchmarks' },
 ]
 
 export default function NavBar({ active, onChange, health }: Props) {
   return (
-    <header className="sticky top-0 z-50 border-b border-[#e4e4e7] bg-white/95 backdrop-blur">
-      <div className="mx-auto flex h-[60px] max-w-[1200px] items-center justify-between gap-4 px-6">
+    <header className="sticky top-0 z-50 border-b border-white/15 bg-black/35 backdrop-blur-md">
+      <div className="mx-auto flex h-[60px] max-w-[1440px] items-center justify-between gap-4 px-6">
         {/* Brand mark matching Figma */}
         <div className="flex items-center gap-2.5">
           <svg
@@ -28,22 +27,22 @@ export default function NavBar({ active, onChange, health }: Props) {
             xmlns="http://www.w3.org/2000/svg"
             aria-hidden="true"
           >
-            <rect width="20" height="20" rx="5" fill="#18181b" />
+            <rect width="20" height="20" rx="5" fill="#1a0b4d" stroke="rgba(255,255,255,0.35)" />
             <circle cx="7" cy="10" r="2.2" fill="#ffffff" />
-            <circle cx="13" cy="10" r="2.2" fill="#818cf8" />
-            <line x1="9.2" y1="10" x2="10.8" y2="10" stroke="#a1a1aa" strokeWidth="1.2" />
+            <circle cx="13" cy="10" r="2.2" fill="#ffb86b" />
+            <line x1="9.2" y1="10" x2="10.8" y2="10" stroke="#cfc6f5" strokeWidth="1.2" />
           </svg>
-          <span className="text-sm font-semibold tracking-[-0.015em] text-[#09090b]">
+          <span className="font-display text-sm font-extrabold tracking-[-0.02em] text-white">
             QSVM Fraud
           </span>
-          <span className="hidden text-xs text-[#a1a1aa] sm:inline">/</span>
-          <span className="hidden text-[13px] text-[#71717a] sm:inline">Unisys 07</span>
+          <span className="hidden text-xs text-white/35 sm:inline">/</span>
+          <span className="hidden text-[13px] text-[#cfc6f5] sm:inline">Unisys 07</span>
         </div>
 
         {/* Segmented pill nav */}
         <nav
           aria-label="Primary"
-          className="flex items-center gap-1 rounded-lg bg-[#f4f4f5] p-1"
+          className="flex items-center gap-1 rounded-full border border-white/15 bg-white/8 p-1"
         >
           {tabs.map((t) => {
             const isActive = active === t.id
@@ -51,10 +50,10 @@ export default function NavBar({ active, onChange, health }: Props) {
               <button
                 key={t.id}
                 onClick={() => onChange(t.id)}
-                className={`rounded-md px-3.5 py-1.5 text-[13px] transition-all cursor-pointer ${
+                className={`rounded-full px-4 py-1.5 text-[13px] transition-all cursor-pointer ${
                   isActive
-                    ? 'bg-white font-medium text-[#09090b] shadow-[0_1px_2px_rgba(0,0,0,0.06)]'
-                    : 'font-normal text-[#71717a] hover:text-[#09090b]'
+                    ? 'bg-white font-bold text-[#1a0b4d] shadow-sm'
+                    : 'font-semibold text-[#e4dcff] hover:text-[#ffb86b]'
                 }`}
               >
                 {t.label}
@@ -65,12 +64,10 @@ export default function NavBar({ active, onChange, health }: Props) {
 
         {/* Live API status badge */}
         <div
-          className={`flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium ${
+          className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium ${
             health.online
-              ? 'bg-[#ecfdf5] text-[#059669]'
-              : health.checking
-                ? 'bg-[#f4f4f5] text-[#71717a]'
-                : 'bg-[#f4f4f5] text-[#71717a]'
+              ? 'border-emerald-400/30 bg-emerald-500/15 text-emerald-300'
+              : 'border-white/15 bg-white/10 text-[#cfc6f5]'
           }`}
           title={
             health.online
@@ -80,7 +77,7 @@ export default function NavBar({ active, onChange, health }: Props) {
         >
           <span
             className={`h-1.5 w-1.5 rounded-full ${
-              health.online ? 'bg-[#059669]' : health.checking ? 'bg-[#a1a1aa]' : 'bg-[#d97706]'
+              health.online ? 'bg-[#6dffc0]' : health.checking ? 'bg-[#cfc6f5]' : 'bg-[#ffb86b]'
             }`}
           />
           <span className="hidden sm:inline">

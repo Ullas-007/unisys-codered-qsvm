@@ -42,6 +42,7 @@ export interface ExperimentState {
   guardrail: GuardrailSummary
   reductionDetail: ReductionDetail
   results: ModelResult[]
+  hqnnResults: ModelResult[]
 }
 
 interface Props {
@@ -88,13 +89,17 @@ function parseCsvHeader(line: string): string[] {
   return cols.filter(Boolean)
 }
 
+function clampInt(raw: string, min: number, max: number, fallback: number): number {
+  const parsed = Number.parseInt(raw, 10)
+  if (Number.isNaN(parsed)) return fallback
+  return Math.max(min, Math.min(max, parsed))
+}
+
 export default function ExperimentPanel({ experiment, onExperimentComplete, onReset }: Props) {
   const [open, setOpen] = useState(true)
-  const [source, setSource] = useState<'default' | 'synthetic' | 'custom'>('default')
-  const [testRatioPct, setTestRatioPct] = useState(20)
-  const [trainSamples, setTrainSamples] = useState(350)
-  const [testSamples, setTestSamples] = useState(150)
-  const [reduction, setReduction] = useState<'pca' | 'mutual_info'>('pca')
+  const [source, setSource] = useState<'default' | 'custom'>('default')
+  const [trainSamplesInput, setTrainSamplesInput] = useState('350')
+  const [testSamplesInput, setTestSamplesInput] = useState('150')
 
   const [csvFile, setCsvFile] = useState<File | null>(null)
   const [csvFilename, setCsvFilename] = useState<string>('')
@@ -130,7 +135,11 @@ export default function ExperimentPanel({ experiment, onExperimentComplete, onRe
     }
     setRunning(true)
     try {
-      const testRatio = Number((testRatioPct / 100).toFixed(2))
+      const testRatio = 0.2
+      const trainSamples = clampInt(trainSamplesInput, 20, 2000, 350)
+      const testSamples = clampInt(testSamplesInput, 10, 5000, 150)
+      setTrainSamplesInput(String(trainSamples))
+      setTestSamplesInput(String(testSamples))
       let res: Response
       if (source === 'custom' && csvFile) {
         const params = new URLSearchParams({
@@ -139,7 +148,7 @@ export default function ExperimentPanel({ experiment, onExperimentComplete, onRe
           test_ratio: String(testRatio),
           train_samples: String(trainSamples),
           test_samples: String(testSamples),
-          reduction,
+          reduction: 'pca',
         })
         res = await fetch(`/api/experiment/upload?${params.toString()}`, {
           method: 'POST',
@@ -153,7 +162,7 @@ export default function ExperimentPanel({ experiment, onExperimentComplete, onRe
           test_ratio: testRatio,
           train_samples: trainSamples,
           test_samples: testSamples,
-          reduction,
+          reduction: 'pca',
         }
         res = await fetch('/api/experiment', {
           method: 'POST',
@@ -163,6 +172,11 @@ export default function ExperimentPanel({ experiment, onExperimentComplete, onRe
       }
       if (!res.ok) {
         const err = await res.json().catch(() => ({ detail: res.statusText }))
+        if (res.status === 503 || (err && err.status === 'offline')) {
+          throw new Error(
+            'Backend API is offline. Start it with: .\\.venv\\Scripts\\python.exe serve_api.py --host 127.0.0.1 --port 8000'
+          )
+        }
         throw new Error(typeof err.detail === 'string' ? err.detail : JSON.stringify(err))
       }
       const data = await res.json()
@@ -172,24 +186,25 @@ export default function ExperimentPanel({ experiment, onExperimentComplete, onRe
         guardrail: data.guardrail,
         reductionDetail: data.reduction_detail,
         results: data.results,
+        hqnnResults: data.hqnn_results ?? experiment.hqnnResults,
       })
     } catch (e: unknown) {
-      setError(e instanceof Error ? e.message : String(e))
+      setError(e instanceof TypeError ? 'Live runs need the Python backend, which this page cannot reach. Run the project locally to use it.' : e instanceof Error ? e.message : String(e))
     } finally {
       setRunning(false)
     }
   }
 
   return (
-    <section className="rounded-xl border border-[#e4e4e7] bg-white">
+    <section className="fs-surface rounded-xl">
       <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
         <div className="flex items-center gap-2.5">
-          <SlidersHorizontal size={15} className="text-[#52525b]" />
-          <h2 className="text-[13px] font-semibold text-[#09090b]">
+          <SlidersHorizontal size={15} className="text-[#cfc6f5]" />
+          <h2 className="text-[13px] font-semibold text-white">
             Dataset &amp; Train/Test Split
           </h2>
           {experiment.isCustomRun && (
-            <span className="rounded-full bg-[#eef2ff] px-2 py-0.5 text-[11px] font-medium text-[#4f46e5]">
+            <span className="rounded-full bg-[#7b5cff]/25 px-2.5 py-0.5 text-[11px] font-medium text-[#c4b5fd]">
               Live run · {experiment.datasetSummary.train_samples}/{experiment.datasetSummary.test_samples}
             </span>
           )}
@@ -199,7 +214,7 @@ export default function ExperimentPanel({ experiment, onExperimentComplete, onRe
           {experiment.isCustomRun && (
             <button
               onClick={onReset}
-              className="flex items-center gap-1 rounded-md px-2.5 py-1 text-xs text-[#71717a] transition-colors hover:bg-[#f4f4f5] hover:text-[#09090b] cursor-pointer"
+              className="fs-btn-ghost gap-1 px-3 py-1 text-xs"
             >
               <RotateCcw size={12} />
               Reset baseline
@@ -207,7 +222,7 @@ export default function ExperimentPanel({ experiment, onExperimentComplete, onRe
           )}
           <button
             onClick={() => setOpen((v) => !v)}
-            className="rounded-md border border-[#e4e4e7] px-2.5 py-1 text-xs font-medium text-[#52525b] transition-colors hover:bg-[#fafafa] hover:text-[#09090b] cursor-pointer"
+            className="fs-btn-ghost px-3 py-1 text-xs"
           >
             {open ? 'Hide' : 'Configure'}
           </button>
@@ -215,18 +230,17 @@ export default function ExperimentPanel({ experiment, onExperimentComplete, onRe
       </div>
 
       {open && (
-        <div className="space-y-4 border-t border-[#e4e4e7] px-5 py-4">
+        <div className="space-y-4 border-t border-white/15 px-5 py-4">
           <div className="flex flex-wrap items-center justify-between gap-4">
             {/* Dataset Source Switcher */}
             <div className="space-y-1.5">
-              <p className="text-[11px] font-medium uppercase tracking-[0.06em] text-[#71717a]">
+              <p className="text-[11px] font-medium uppercase tracking-[0.06em] text-[#cfc6f5]">
                 Dataset Source
               </p>
-              <div className="flex rounded-lg bg-[#f4f4f5] p-[3px]">
+              <div className="flex rounded-full border border-white/15 bg-white/8 p-[3px]">
                 {(
                   [
                     ['default', 'Default CSV'],
-                    ['synthetic', 'Synthetic (25k)'],
                     ['custom', 'Upload CSV'],
                   ] as const
                 ).map(([id, label]) => (
@@ -236,10 +250,10 @@ export default function ExperimentPanel({ experiment, onExperimentComplete, onRe
                       setSource(id)
                       setError(null)
                     }}
-                    className={`rounded-md px-3 py-1.5 text-xs transition-all cursor-pointer ${
+                    className={`rounded-full px-3 py-1.5 text-xs transition-all cursor-pointer ${
                       source === id
-                        ? 'bg-white font-medium text-[#09090b] shadow-[0_1px_2px_rgba(0,0,0,0.06)]'
-                        : 'text-[#71717a] hover:text-[#09090b]'
+                        ? 'bg-white font-bold text-[#1a0b4d] shadow-sm'
+                        : 'font-semibold text-[#e4dcff] hover:text-[#ffb86b]'
                     }`}
                   >
                     {label}
@@ -250,23 +264,24 @@ export default function ExperimentPanel({ experiment, onExperimentComplete, onRe
 
             {/* Quick Split Presets */}
             <div className="space-y-1.5">
-              <p className="text-[11px] font-medium uppercase tracking-[0.06em] text-[#71717a]">
+              <p className="text-[11px] font-medium uppercase tracking-[0.06em] text-[#cfc6f5]">
                 Quick Split Presets
               </p>
               <div className="flex flex-wrap gap-1.5">
                 {SPLIT_PRESETS.map((p) => {
-                  const active = trainSamples === p.train && testSamples === p.test
+                  const active =
+                    Number(trainSamplesInput) === p.train && Number(testSamplesInput) === p.test
                   return (
                     <button
                       key={p.label}
                       onClick={() => {
-                        setTrainSamples(p.train)
-                        setTestSamples(p.test)
+                        setTrainSamplesInput(String(p.train))
+                        setTestSamplesInput(String(p.test))
                       }}
-                      className={`rounded-md border px-2.5 py-1 text-xs transition-colors cursor-pointer ${
+                      className={`px-3 py-1 text-xs transition-colors cursor-pointer ${
                         active
-                          ? 'border-[#18181b] bg-[#18181b] font-medium text-white'
-                          : 'border-[#e4e4e7] bg-white text-[#52525b] hover:bg-[#fafafa] hover:text-[#09090b]'
+                          ? 'fs-btn'
+                          : 'fs-btn-ghost'
                       }`}
                     >
                       {p.label}
@@ -279,16 +294,16 @@ export default function ExperimentPanel({ experiment, onExperimentComplete, onRe
 
           {/* Custom CSV Upload Dropzone */}
           {source === 'custom' && (
-            <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-dashed border-[#d4d4d8] bg-[#fafafa] px-4 py-3">
-              <label className="flex cursor-pointer items-center gap-3 text-xs text-[#52525b]">
-                <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#e4e4e7] bg-white text-[#09090b]">
+            <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-dashed border-white/30 bg-white/5 px-4 py-3">
+              <label className="flex cursor-pointer items-center gap-3 text-xs text-[#e4dcff]">
+                <span className="flex h-8 w-8 items-center justify-center rounded-full border border-white/25 bg-white/10 text-white">
                   <Upload size={14} />
                 </span>
                 <div>
-                  <p className="font-medium text-[#09090b]">
+                  <p className="font-medium text-white">
                     {csvFilename ? csvFilename : 'Choose a .csv dataset file'}
                   </p>
-                  <p className="text-[11px] text-[#71717a]">
+                  <p className="text-[11px] text-[#cfc6f5]">
                     {csvPreview
                       ? `${formatFileSize(csvPreview.sizeBytes)} · ${csvPreview.cols.length} columns`
                       : 'No file size limit · Requires ≥ 4 numeric columns + binary {0, 1} target'}
@@ -297,13 +312,13 @@ export default function ExperimentPanel({ experiment, onExperimentComplete, onRe
                 <input type="file" accept=".csv,text/csv" onChange={handleFileChange} className="hidden" />
               </label>
 
-              <label className="flex items-center gap-2 text-xs text-[#52525b]">
+              <label className="flex items-center gap-2 text-xs text-[#e4dcff]">
                 <span>Target column</span>
                 {csvPreview && csvPreview.cols.length > 0 ? (
                   <select
                     value={targetCol}
                     onChange={(e) => setTargetCol(e.target.value)}
-                    className="rounded-md border border-[#e4e4e7] bg-white px-2.5 py-1.5 text-xs font-medium text-[#09090b] focus:border-[#18181b] focus:outline-none"
+                    className="rounded-lg border border-white/25 bg-[#08041f]/80 px-2.5 py-1.5 text-xs font-medium text-white focus:border-[#ffb86b] focus:outline-none"
                   >
                     {csvPreview.cols.map((col) => (
                       <option key={col} value={col}>
@@ -316,7 +331,7 @@ export default function ExperimentPanel({ experiment, onExperimentComplete, onRe
                     type="text"
                     value={targetCol}
                     onChange={(e) => setTargetCol(e.target.value)}
-                    className="w-28 rounded-md border border-[#e4e4e7] bg-white px-2.5 py-1.5 text-xs text-[#09090b] focus:border-[#18181b] focus:outline-none"
+                    className="w-28 rounded-lg border border-white/25 bg-[#08041f]/80 px-2.5 py-1.5 text-xs text-white focus:border-[#ffb86b] focus:outline-none"
                   />
                 )}
               </label>
@@ -325,81 +340,50 @@ export default function ExperimentPanel({ experiment, onExperimentComplete, onRe
 
           {/* Configurable Split Parameters */}
           <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-            <label className="block space-y-1.5">
-              <div className="flex justify-between text-xs">
-                <span className="text-[#71717a]">Holdout Split (Train / Test)</span>
-                <span className="font-medium text-[#09090b]">
-                  {100 - testRatioPct}% / {testRatioPct}%
-                </span>
+            <div className="space-y-1">
+              <span className="block text-xs text-[#cfc6f5]">Holdout Split</span>
+              <div className="rounded-lg border border-white/15 bg-white/5 px-3 py-1.5 text-xs font-medium text-white">
+                Default 80% / 20% <span className="font-normal text-[#cfc6f5]">(Stratified Train / Test)</span>
               </div>
-              <input
-                type="range"
-                min={10}
-                max={40}
-                step={5}
-                value={testRatioPct}
-                onChange={(e) => setTestRatioPct(Number(e.target.value))}
-                className="w-full accent-[#18181b]"
-              />
-            </label>
+            </div>
 
             <label className="block space-y-1">
-              <span className="text-xs text-[#71717a]">Train Samples (20–2,000)</span>
+              <span className="text-xs text-[#cfc6f5]">Train Samples (20–2,000)</span>
               <input
                 type="number"
                 min={20}
                 max={2000}
                 step={10}
-                value={trainSamples}
-                onChange={(e) => setTrainSamples(Math.max(20, Math.min(2000, Number(e.target.value) || 20)))}
-                className="w-full rounded-lg border border-[#e4e4e7] bg-[#fafafa] px-3 py-1.5 text-xs text-[#09090b] focus:border-[#18181b] focus:bg-white focus:outline-none"
+                value={trainSamplesInput}
+                onChange={(e) => setTrainSamplesInput(e.target.value)}
+                onBlur={() =>
+                  setTrainSamplesInput(String(clampInt(trainSamplesInput, 20, 2000, 350)))
+                }
+                className="w-full rounded-lg border border-white/25 bg-[#08041f]/80 px-3 py-1.5 text-xs text-white focus:border-[#ffb86b] focus:outline-none"
               />
             </label>
 
             <label className="block space-y-1">
-              <span className="text-xs text-[#71717a]">Test Samples (10–5,000)</span>
+              <span className="text-xs text-[#cfc6f5]">Test Samples (10–5,000)</span>
               <input
                 type="number"
                 min={10}
                 max={5000}
                 step={10}
-                value={testSamples}
-                onChange={(e) => setTestSamples(Math.max(10, Math.min(5000, Number(e.target.value) || 10)))}
-                className="w-full rounded-lg border border-[#e4e4e7] bg-[#fafafa] px-3 py-1.5 text-xs text-[#09090b] focus:border-[#18181b] focus:bg-white focus:outline-none"
+                value={testSamplesInput}
+                onChange={(e) => setTestSamplesInput(e.target.value)}
+                onBlur={() =>
+                  setTestSamplesInput(String(clampInt(testSamplesInput, 10, 5000, 150)))
+                }
+                className="w-full rounded-lg border border-white/25 bg-[#08041f]/80 px-3 py-1.5 text-xs text-white focus:border-[#ffb86b] focus:outline-none"
               />
             </label>
 
-            <div className="flex items-end justify-between gap-2">
-              <div className="space-y-1">
-                <span className="block text-xs text-[#71717a]">4D Reducer</span>
-                <div className="flex rounded-lg bg-[#f4f4f5] p-[2px]">
-                  <button
-                    onClick={() => setReduction('pca')}
-                    className={`rounded-md px-2.5 py-1 text-xs cursor-pointer ${
-                      reduction === 'pca'
-                        ? 'bg-white font-medium text-[#09090b] shadow-[0_1px_2px_rgba(0,0,0,0.06)]'
-                        : 'text-[#71717a]'
-                    }`}
-                  >
-                    PCA-4
-                  </button>
-                  <button
-                    onClick={() => setReduction('mutual_info')}
-                    className={`rounded-md px-2.5 py-1 text-xs cursor-pointer ${
-                      reduction === 'mutual_info'
-                        ? 'bg-white font-medium text-[#09090b] shadow-[0_1px_2px_rgba(0,0,0,0.06)]'
-                        : 'text-[#71717a]'
-                    }`}
-                  >
-                    MI-4
-                  </button>
-                </div>
-              </div>
-
+            <div className="flex items-end justify-end">
               <button
                 onClick={runExperiment}
                 disabled={running}
-                className="flex items-center gap-1.5 rounded-lg bg-[#18181b] px-4 py-2 text-xs font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                className="fs-btn fs-btn-cta"
               >
                 {running && <Loader2 size={13} className="animate-spin" />}
                 {running ? 'Running…' : 'Run split'}
@@ -408,7 +392,7 @@ export default function ExperimentPanel({ experiment, onExperimentComplete, onRe
           </div>
 
           {error && (
-            <div className="rounded-lg border border-[#fecaca] bg-[#fef2f2] px-3.5 py-2.5 text-xs text-[#dc2626]">
+            <div className="rounded-lg border border-[#ff8095]/40 bg-[#e0143c]/15 px-3.5 py-2.5 text-xs text-[#ffb3c1]">
               {error}
             </div>
           )}
