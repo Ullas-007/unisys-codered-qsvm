@@ -1,0 +1,6 @@
+Model,TP,TN,FP,FN,Precision,Recall,F1,ROC-AUC,PR-AUC,Runtime_s,Threshold,Expected_Cost,Escalation_Rate,Fallback_Count,P95_Latency_ms
+Logistic Regression,8,136,5,1,0.6154,0.8889,0.7273,0.9764,0.9145,0.0087,0.5,,,,
+Random Forest,7,140,1,2,0.875,0.7778,0.8235,0.9677,0.897,0.3645,0.5,,,,
+HQNN (4-qubit VQC),5,137,4,4,0.5556,0.5556,0.5556,0.9102,0.6471,6.3738,0.5,,,,
+Two-Stage (Pre-Filter + HQNN),8,136,5,1,0.6154,0.8889,0.7273,0.9819,0.9201,4.7197,0.5,,,,
+Mutual-Info-4,8,137,4,1,0.6667,0.8889,0.7619,0.963,0.9067,4.6041,0.5,,,,
