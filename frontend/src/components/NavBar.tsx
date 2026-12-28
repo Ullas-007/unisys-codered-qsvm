@@ -33,10 +33,8 @@ export default function NavBar({ active, onChange, health }: Props) {
             <line x1="9.2" y1="10" x2="10.8" y2="10" stroke="#cfc6f5" strokeWidth="1.2" />
           </svg>
           <span className="font-display text-sm font-extrabold tracking-[-0.02em] text-white">
-            QSVM Fraud
+            PiQuard
           </span>
-          <span className="hidden text-xs text-white/35 sm:inline">/</span>
-          <span className="hidden text-[13px] text-[#cfc6f5] sm:inline">Unisys 07</span>
         </div>
 
         {/* Segmented pill nav */}
