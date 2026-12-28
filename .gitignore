@@ -9,6 +9,10 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 
+# Node / frontend dependencies & builds
+node_modules/
+dist/
+
 # Raw datasets
 data/creditcard.csv
 creditcard.csv
