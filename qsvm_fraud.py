@@ -641,7 +641,10 @@ class Stage2QuantumSVM:
 
 
 def extract_stage1_linear_coef(classical_stage1: Any) -> np.ndarray | None:
-    """Extract 1D linear feature weights from LogisticRegression or CalibratedClassifierCV."""
+    """Extract 1D linear feature weights from LogisticRegression, CalibratedClassifierCV, or SoftVotingEnsemble."""
+    if hasattr(classical_stage1, "lr_estimator"):
+        return extract_stage1_linear_coef(classical_stage1.lr_estimator)
+
     if hasattr(classical_stage1, "coef_"):
         return np.asarray(classical_stage1.coef_, dtype=float).ravel()
 

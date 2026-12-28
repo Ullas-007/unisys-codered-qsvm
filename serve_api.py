@@ -47,7 +47,9 @@ from data_and_baselines import (
     prepare_stratified_splits,
 )
 from field_guardrails import (
+    VALID_STAGE1_MODELS,
     CircuitBreaker,
+    SoftVotingEnsemble,
     compute_two_stage_oof_probabilities,
     fit_calibrated_classical_stage1,
     score_with_fallback,
@@ -129,6 +131,7 @@ DECLARED_REQUEST_KEYS: frozenset[str] = frozenset(
         "low_band",
         "high_band",
         "timeout_s",
+        "stage1_model",
         "transaction_id",
         "sample",
         "samples",
@@ -231,6 +234,10 @@ class LoadedTwoStageBundle:
     circuit_breaker: CircuitBreaker = field(
         default_factory=lambda: CircuitBreaker(failure_threshold=3, cooldown_s=30.0)
     )
+    stage1_model: str = "logreg"
+    stage1_models: dict[str, Any] = field(default_factory=dict)
+    w_lr: float = 0.5
+    w_xgb: float = 0.5
 
 
 class NonBlockingShadowAuditor:
@@ -315,9 +322,16 @@ def train_and_save_two_stage_artifacts(
     timeout_s: float = 2.0,
     fn_cost: float = 10.0,
     fp_cost: float = 1.0,
+    stage1_model: str = "logreg",
+    w_lr: float = 0.5,
+    w_xgb: float = 0.5,
     random_state: int = RANDOM_STATE,
 ) -> Path:
     """Train leak-free Two-Stage artifacts and persist cached Stage-2 statevectors."""
+    if stage1_model not in VALID_STAGE1_MODELS:
+        raise ValueError(
+            f"Unsupported stage1_model={stage1_model!r}; expected one of {VALID_STAGE1_MODELS}."
+        )
     X, y, _ = load_fraud_dataset(data_path=data_path, random_state=random_state)
     feature_names = list(X.columns)
     X_train_scaled, _, y_train_full, _, robust_scaler = prepare_stratified_splits(
@@ -348,6 +362,9 @@ def train_and_save_two_stage_artifacts(
         timeout_s=timeout_s,
         kernel_mode=kernel_mode,
         reduction=reduction,
+        stage1_model=stage1_model,
+        w_lr=w_lr,
+        w_xgb=w_xgb,
         n_splits=5,
         random_state=random_state,
     )
@@ -358,11 +375,30 @@ def train_and_save_two_stage_artifacts(
         fp_cost=fp_cost,
     )
 
-    stage1_clf = fit_calibrated_classical_stage1(
+    lr_stage1 = fit_calibrated_classical_stage1(
         X_train_sub,
         y_train_sub,
         random_state=random_state,
+        stage1_model="logreg",
     )
+    xgb_stage1 = fit_calibrated_classical_stage1(
+        X_train_sub,
+        y_train_sub,
+        random_state=random_state,
+        stage1_model="xgboost",
+    )
+    soft_voting_stage1 = SoftVotingEnsemble(
+        lr_estimator=lr_stage1,
+        xgb_estimator=xgb_stage1,
+        w_lr=w_lr,
+        w_xgb=w_xgb,
+    )
+    stage1_models = {
+        "logreg": lr_stage1,
+        "xgboost": xgb_stage1,
+        "soft_voting": soft_voting_stage1,
+    }
+    stage1_clf = stage1_models[stage1_model]
     stage2_qsvm = Stage2QuantumSVM(
         n_qubits=N_QUBITS,
         n_layers=n_layers,
@@ -387,6 +423,10 @@ def train_and_save_two_stage_artifacts(
     serializable_payload = {
         "robust_scaler": robust_scaler,
         "stage1_clf": stage1_clf,
+        "stage1_model": stage1_model,
+        "stage1_models": stage1_models,
+        "w_lr": float(soft_voting_stage1.w_lr),
+        "w_xgb": float(soft_voting_stage1.w_xgb),
         "compressor": stage2_qsvm.compressor_,
         "train_embeddings": stage2_qsvm.train_embeddings_,
         "train_statevectors": stage2_qsvm.train_statevectors_,
@@ -464,6 +504,11 @@ def load_two_stage_artifacts(
         probs, margins = stage2_qsvm.predict_proba_and_margin(x_2d)
         return float(probs[0]), float(margins[0])
 
+    loaded_stage1_model = str(payload.get("stage1_model", "logreg"))
+    loaded_stage1_models = dict(payload.get("stage1_models", {}))
+    if loaded_stage1_model not in loaded_stage1_models:
+        loaded_stage1_models[loaded_stage1_model] = payload["stage1_clf"]
+
     return LoadedTwoStageBundle(
         robust_scaler=payload["robust_scaler"],
         stage1_clf=payload["stage1_clf"],
@@ -478,6 +523,10 @@ def load_two_stage_artifacts(
         ref_medians=np.asarray(payload["ref_medians"], dtype=float),
         ref_iqrs=np.asarray(payload["ref_iqrs"], dtype=float),
         top_mi_indices=list(payload["top_mi_indices"]),
+        stage1_model=loaded_stage1_model,
+        stage1_models=loaded_stage1_models,
+        w_lr=float(payload.get("w_lr", 0.5)),
+        w_xgb=float(payload.get("w_xgb", 0.5)),
     )
 
 
@@ -702,6 +751,10 @@ class ScoreRequest(BaseModel):
         allow_inf_nan=False,
         description="Optional Stage-2 QSVM timeout in seconds (default: 2.0).",
     )
+    stage1_model: str | None = Field(
+        default=None,
+        description="Optional Stage-1 pre-filter override: 'logreg', 'xgboost', or 'soft_voting'.",
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -725,6 +778,13 @@ class ScoreRequest(BaseModel):
         pre_scaled_flag = raw_data.get("pre_scaled")
         if pre_scaled_flag is not None and not isinstance(pre_scaled_flag, bool):
             raise ValueError("pre_scaled must be a boolean when provided.")
+
+        req_stage1 = raw_data.get("stage1_model")
+        if req_stage1 is not None:
+            if not isinstance(req_stage1, str) or req_stage1 not in VALID_STAGE1_MODELS:
+                raise ValueError(
+                    f"Invalid stage1_model={req_stage1!r}; expected one of {VALID_STAGE1_MODELS}."
+                )
 
         # 2. Check top-level extra keys: reject unrecognized non-feature fields.
         top_feature_dict: dict[str, Any] = {}
@@ -1135,6 +1195,10 @@ def create_app(
             "high_band": bundle.high_band,
             "timeout_s": bundle.timeout_s,
             "n_features": len(bundle.feature_names),
+            "stage1_model": bundle.stage1_model,
+            "available_stage1_models": sorted(bundle.stage1_models.keys()),
+            "w_lr": round(bundle.w_lr, 4),
+            "w_xgb": round(bundle.w_xgb, 4),
             "circuit_state": bundle.circuit_breaker.state,
             "idempotency_cache_size": len(idem_store),
         }
@@ -1214,6 +1278,21 @@ def create_app(
 
         X_scaled, is_batch = _coerce_input_matrix(req, bundle)
 
+        selected_stage1_name = req.stage1_model or bundle.stage1_model
+        if req.stage1_model is not None:
+            if req.stage1_model not in bundle.stage1_models:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        f"Requested stage1_model='{req.stage1_model}' is not available in "
+                        f"the loaded artifact bundle ({sorted(bundle.stage1_models.keys())}). "
+                        f"Re-run 'serve_api.py --train-artifacts --stage1-model {req.stage1_model}'."
+                    ),
+                )
+            active_stage1_clf = bundle.stage1_models[req.stage1_model]
+        else:
+            active_stage1_clf = bundle.stage1_clf
+
         tx_id = req.transaction_id.strip() if req.transaction_id is not None else None
         if tx_id:
             cached_replay = idem_store.get(tx_id)
@@ -1224,7 +1303,7 @@ def create_app(
 
         fallback_res = score_with_fallback(
             X_scaled,
-            bundle.stage1_clf,
+            active_stage1_clf,
             bundle.qsvm_scorer,
             low_band=low_band,
             high_band=high_band,
@@ -1287,6 +1366,7 @@ def create_app(
                         "qsvm_decision_margin": margin_opt,
                         "threshold": round(threshold, 6),
                         "stage_used": item.stage_used,
+                        "stage1_model": selected_stage1_name,
                         "fallback_used": item.fallback_used,
                         "circuit_state": item.circuit_state,
                         "latency_ms": item.latency_ms,
@@ -1472,13 +1552,24 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Serve Two-Stage Fraud Scoring FastAPI endpoint.")
     parser.add_argument("--smoke-test", action="store_true", help="Run FastAPI endpoint smoke checks.")
     parser.add_argument("--train-artifacts", action="store_true", help="Pre-train and save model artifacts.")
+    parser.add_argument("--stage1-model", choices=list(VALID_STAGE1_MODELS), default="logreg")
+    parser.add_argument("--w-lr", type=float, default=0.5)
+    parser.add_argument("--w-xgb", type=float, default=0.5)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
 
     if args.train_artifacts:
-        saved = train_and_save_two_stage_artifacts(DEFAULT_ARTIFACT_PATH)
-        print(f"Saved Two-Stage artifacts : {saved}")
+        saved = train_and_save_two_stage_artifacts(
+            DEFAULT_ARTIFACT_PATH,
+            stage1_model=args.stage1_model,
+            w_lr=args.w_lr,
+            w_xgb=args.w_xgb,
+        )
+        print(
+            f"Saved Two-Stage artifacts : {saved} "
+            f"(default stage1_model={args.stage1_model}, w_lr={args.w_lr}, w_xgb={args.w_xgb})"
+        )
         return
 
     if args.smoke_test:

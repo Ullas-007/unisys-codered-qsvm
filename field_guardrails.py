@@ -29,6 +29,7 @@ from sklearn.calibration import CalibratedClassifierCV
 from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import StratifiedKFold
 from sklearn.svm import SVC
+from xgboost import XGBClassifier
 
 from data_and_baselines import (
     DEFAULT_DATA_PATH,
@@ -50,6 +51,8 @@ from qsvm_fraud import (
 )
 
 logger = logging.getLogger("field_guardrails")
+
+VALID_STAGE1_MODELS = ("logreg", "xgboost", "soft_voting")
 
 
 class CircuitBreaker:
@@ -230,6 +233,9 @@ class GuardrailBenchmarkResult:
     tuned_cost: float
     runtime_s: float
     scoring: FallbackScoreResult
+    stage1_model: str = "logreg"
+    w_lr: float = 0.5
+    w_xgb: float = 0.5
 
 
 def compute_expected_cost(
@@ -333,12 +339,128 @@ def tune_threshold_for_cost(
     return float(np.clip(tuned_threshold, 1e-4, 1.0 - 1e-4))
 
 
-def fit_calibrated_classical_stage1(
+class SoftVotingEnsemble:
+    """Calibrated Soft Voting ensemble combining Logistic Regression and XGBoost.
+
+    Computes ``P_ensemble = w_lr * P_lr + w_xgb * P_xgb`` (normalized if weights
+    do not sum to 1.0) using pre-fitted, leak-free calibrated base estimators.
+    """
+
+    def __init__(
+        self,
+        lr_estimator: Any,
+        xgb_estimator: Any,
+        w_lr: float = 0.5,
+        w_xgb: float = 0.5,
+    ) -> None:
+        if w_lr < 0.0 or w_xgb < 0.0 or (w_lr + w_xgb) <= 0.0:
+            raise ValueError(
+                f"Soft voting weights must be non-negative with positive sum; "
+                f"got w_lr={w_lr}, w_xgb={w_xgb}."
+            )
+        weight_sum = float(w_lr + w_xgb)
+        self.lr_estimator = lr_estimator
+        self.xgb_estimator = xgb_estimator
+        self.w_lr = float(w_lr) / weight_sum
+        self.w_xgb = float(w_xgb) / weight_sum
+        self.classes_ = np.array([0, 1], dtype=int)
+
+    def predict_proba(self, X: np.ndarray) -> np.ndarray:
+        """Return weighted soft-voting class probabilities ``[P(0), P(1)]``."""
+        p_lr = np.asarray(self.lr_estimator.predict_proba(X), dtype=float)
+        p_xgb = np.asarray(self.xgb_estimator.predict_proba(X), dtype=float)
+        p_ens = self.w_lr * p_lr + self.w_xgb * p_xgb
+        return np.clip(p_ens, 0.0, 1.0)
+
+    def predict(self, X: np.ndarray) -> np.ndarray:
+        """Predict binary labels at default 0.50 probability threshold."""
+        return (self.predict_proba(X)[:, 1] >= 0.50).astype(int)
+
+
+def fit_calibrated_xgboost(
     X_train: np.ndarray,
     y_train: np.ndarray,
     random_state: int = RANDOM_STATE,
 ) -> CalibratedClassifierCV:
-    """Fit a Platt-calibrated Logistic Regression Stage-1 pre-filter on training data."""
+    """Fit a Platt-calibrated XGBoost classifier strictly on training data via StratifiedKFold."""
+    n_pos = int(np.sum(y_train == 1))
+    n_neg = int(np.sum(y_train == 0))
+    cv_splits = max(2, min(5, n_pos, n_neg))
+    cv = StratifiedKFold(n_splits=cv_splits, shuffle=True, random_state=random_state)
+    scale_pos_weight = float(n_neg) / float(max(n_pos, 1))
+
+    base_xgb = XGBClassifier(
+        n_estimators=150,
+        max_depth=3,
+        learning_rate=0.05,
+        subsample=0.8,
+        colsample_bytree=0.8,
+        reg_lambda=1.0,
+        scale_pos_weight=scale_pos_weight,
+        eval_metric="logloss",
+        random_state=random_state,
+        n_jobs=1,
+    )
+    calibrated_xgb = CalibratedClassifierCV(
+        estimator=base_xgb,
+        method="sigmoid",
+        cv=cv,
+    )
+    calibrated_xgb.fit(X_train, y_train)
+    return calibrated_xgb
+
+
+def fit_calibrated_soft_voting(
+    X_train: np.ndarray,
+    y_train: np.ndarray,
+    w_lr: float = 0.5,
+    w_xgb: float = 0.5,
+    random_state: int = RANDOM_STATE,
+) -> SoftVotingEnsemble:
+    """Fit leak-free calibrated Logistic Regression + XGBoost soft voting ensemble."""
+    lr_cal = fit_calibrated_classical_stage1(
+        X_train,
+        y_train,
+        random_state=random_state,
+        stage1_model="logreg",
+    )
+    xgb_cal = fit_calibrated_xgboost(
+        X_train,
+        y_train,
+        random_state=random_state,
+    )
+    return SoftVotingEnsemble(
+        lr_estimator=lr_cal,
+        xgb_estimator=xgb_cal,
+        w_lr=w_lr,
+        w_xgb=w_xgb,
+    )
+
+
+def fit_calibrated_classical_stage1(
+    X_train: np.ndarray,
+    y_train: np.ndarray,
+    random_state: int = RANDOM_STATE,
+    stage1_model: str = "logreg",
+    w_lr: float = 0.5,
+    w_xgb: float = 0.5,
+) -> Any:
+    """Fit a leak-free Platt-calibrated Stage-1 classifier (logreg, xgboost, or soft_voting)."""
+    if stage1_model not in VALID_STAGE1_MODELS:
+        raise ValueError(
+            f"Unsupported stage1_model={stage1_model!r}; expected one of {VALID_STAGE1_MODELS}."
+        )
+    if stage1_model == "xgboost":
+        return fit_calibrated_xgboost(X_train, y_train, random_state=random_state)
+    if stage1_model == "soft_voting":
+        return fit_calibrated_soft_voting(
+            X_train,
+            y_train,
+            w_lr=w_lr,
+            w_xgb=w_xgb,
+            random_state=random_state,
+        )
+
     n_pos = int(np.sum(y_train == 1))
     n_neg = int(np.sum(y_train == 0))
     cv_splits = max(2, min(5, n_pos, n_neg))
@@ -617,6 +739,9 @@ def compute_two_stage_oof_probabilities(
     blend_weight: float = 0.5,
     kernel_mode: str = "auto",
     reduction: str = "pca",
+    stage1_model: str = "logreg",
+    w_lr: float = 0.5,
+    w_xgb: float = 0.5,
     n_splits: int = 5,
     random_state: int = RANDOM_STATE,
 ) -> np.ndarray:
@@ -640,6 +765,9 @@ def compute_two_stage_oof_probabilities(
             X_tr_fold,
             y_tr_fold,
             random_state=random_state + fold_idx,
+            stage1_model=stage1_model,
+            w_lr=w_lr,
+            w_xgb=w_xgb,
         )
         stage2_fold_scorer = build_stage2_qsvm_scorer(
             X_tr_fold,
@@ -678,6 +806,9 @@ def run_guardrailed_two_stage(
     n_layers: int = 2,
     kernel_mode: str = "auto",
     reduction: str = "pca",
+    stage1_model: str = "logreg",
+    w_lr: float = 0.5,
+    w_xgb: float = 0.5,
     device_name: str = "lightning.qubit",
     oof_splits: int = 5,
     random_state: int = RANDOM_STATE,
@@ -686,6 +817,10 @@ def run_guardrailed_two_stage(
     if reduction not in VALID_REDUCTION_MODES:
         raise ValueError(
             f"Unsupported reduction={reduction!r}; expected one of {VALID_REDUCTION_MODES}."
+        )
+    if stage1_model not in VALID_STAGE1_MODELS:
+        raise ValueError(
+            f"Unsupported stage1_model={stage1_model!r}; expected one of {VALID_STAGE1_MODELS}."
         )
     t0 = time.perf_counter()
     _, _, state_qnode, quantum_kernel = build_quantum_kernel_components(
@@ -705,6 +840,9 @@ def run_guardrailed_two_stage(
         blend_weight=blend_weight,
         kernel_mode=kernel_mode,
         reduction=reduction,
+        stage1_model=stage1_model,
+        w_lr=w_lr,
+        w_xgb=w_xgb,
         n_splits=oof_splits,
         random_state=random_state,
     )
@@ -725,6 +863,9 @@ def run_guardrailed_two_stage(
         X_train,
         y_train,
         random_state=random_state,
+        stage1_model=stage1_model,
+        w_lr=w_lr,
+        w_xgb=w_xgb,
     )
     stage2_scorer = build_stage2_qsvm_scorer(
         X_train,
@@ -806,6 +947,9 @@ def run_guardrailed_two_stage(
         tuned_cost=tuned_cost,
         runtime_s=runtime_s,
         scoring=scoring,
+        stage1_model=stage1_model,
+        w_lr=w_lr,
+        w_xgb=w_xgb,
     )
 
 
@@ -881,6 +1025,9 @@ def main() -> None:
     parser.add_argument("--high-band", type=float, default=0.80)
     parser.add_argument("--timeout-s", type=float, default=2.0)
     parser.add_argument("--reduction", choices=list(VALID_REDUCTION_MODES), default="pca")
+    parser.add_argument("--stage1-model", choices=list(VALID_STAGE1_MODELS), default="logreg")
+    parser.add_argument("--w-lr", type=float, default=0.5)
+    parser.add_argument("--w-xgb", type=float, default=0.5)
     args = parser.parse_args()
 
     logging.basicConfig(
@@ -917,7 +1064,11 @@ def main() -> None:
         high_band=args.high_band,
         timeout_s=args.timeout_s,
         reduction=args.reduction,
+        stage1_model=args.stage1_model,
+        w_lr=args.w_lr,
+        w_xgb=args.w_xgb,
     )
+    print(f"stage1_model    : {res.stage1_model} (w_lr={res.w_lr:.2f}, w_xgb={res.w_xgb:.2f})")
     print(f"tuned_threshold : {res.tuned_threshold:.4f}")
     print(f"escalation_rate : {res.escalation_rate:.4f} ({res.escalated_count}/{res.test_count})")
     print(f"fallback_count  : {res.fallback_count}")

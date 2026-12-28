@@ -18,6 +18,7 @@ from io import BytesIO
 import json
 import logging
 from pathlib import Path
+import time
 
 import matplotlib
 
@@ -32,12 +33,15 @@ from sklearn.metrics import precision_recall_curve
 from data_and_baselines import (
     DEFAULT_DATA_PATH,
     RANDOM_STATE,
+    evaluate_model,
     load_fraud_dataset,
     prepare_stratified_splits,
 )
 from field_guardrails import (
+    VALID_STAGE1_MODELS,
     GuardrailBenchmarkResult,
     compute_expected_cost,
+    fit_calibrated_classical_stage1,
     run_guardrailed_two_stage,
 )
 from qsvm_fraud import (
@@ -367,6 +371,173 @@ def print_and_log_guardrails(
     logger.info("Guardrail benchmark report: %s", json.dumps(payload, sort_keys=True))
 
 
+def run_stage1_ensemble_comparison(
+    X_train: np.ndarray,
+    y_train: np.ndarray,
+    X_test: np.ndarray,
+    y_test: np.ndarray,
+    fn_cost: float = 10.0,
+    fp_cost: float = 1.0,
+    low_band: float = 0.20,
+    high_band: float = 0.80,
+    timeout_s: float = 2.0,
+    w_lr: float = 0.5,
+    w_xgb: float = 0.5,
+    n_layers: int = 2,
+    kernel_mode: str = "auto",
+    reduction: str = "pca",
+    device_name: str = "lightning.qubit",
+    random_state: int = RANDOM_STATE,
+) -> list[dict[str, object]]:
+    """Compare calibrated LR, XGBoost, Soft Voting, and their Two-Stage QSVM hybrids."""
+    model_specs = [
+        ("logreg", "Logistic Regression (Calibrated)", "Two-Stage (LR + QSVM)"),
+        ("xgboost", "XGBoost (Calibrated)", "Two-Stage (XGBoost + QSVM)"),
+        (
+            "soft_voting",
+            f"Soft Voting (LR {w_lr:.2f} + XGB {w_xgb:.2f})",
+            "Two-Stage (Soft Voting + QSVM)",
+        ),
+    ]
+    rows: list[dict[str, object]] = []
+
+    for mode_key, standalone_label, two_stage_label in model_specs:
+        # 1. Standalone calibrated classical model
+        t0 = time.perf_counter()
+        clf = fit_calibrated_classical_stage1(
+            X_train,
+            y_train,
+            random_state=random_state,
+            stage1_model=mode_key,
+            w_lr=w_lr,
+            w_xgb=w_xgb,
+        )
+        per_sample_ms: list[float] = []
+        p_test_list: list[float] = []
+        for idx in range(len(X_test)):
+            ts = time.perf_counter()
+            p_val = float(clf.predict_proba(X_test[idx : idx + 1])[0, 1])
+            per_sample_ms.append((time.perf_counter() - ts) * 1000.0)
+            p_test_list.append(p_val)
+        standalone_runtime_s = time.perf_counter() - t0
+        p_test = np.asarray(p_test_list, dtype=float)
+        y_pred = (p_test >= 0.50).astype(int)
+        m_std = evaluate_model(standalone_label, y_test, y_pred, p_test)
+        cost_std = compute_expected_cost(y_test, y_pred, fn_cost=fn_cost, fp_cost=fp_cost)
+        rows.append(
+            {
+                "Model": standalone_label,
+                "TP": m_std.tp,
+                "TN": m_std.tn,
+                "FP": m_std.fp,
+                "FN": m_std.fn,
+                "Precision": round(m_std.precision, 4),
+                "Recall": round(m_std.recall, 4),
+                "F1": round(m_std.f1, 4),
+                "ROC-AUC": round(m_std.roc_auc, 4),
+                "PR-AUC": round(m_std.pr_auc, 4),
+                "Runtime_s": round(standalone_runtime_s, 4),
+                "Threshold": 0.50,
+                "Expected_Cost": round(cost_std, 4),
+                "Escalation_Rate": 0.0,
+                "Fallback_Count": 0,
+                "P95_Latency_ms": round(float(np.percentile(per_sample_ms, 95)), 4),
+            }
+        )
+
+        # 2. Corresponding Two-Stage guardrailed hybrid (cost-tuned via OOF CV)
+        gr = run_guardrailed_two_stage(
+            X_train=X_train,
+            y_train=y_train,
+            X_test=X_test,
+            y_test=y_test,
+            fn_cost=fn_cost,
+            fp_cost=fp_cost,
+            low_band=low_band,
+            high_band=high_band,
+            timeout_s=timeout_s,
+            n_layers=n_layers,
+            kernel_mode=kernel_mode,
+            reduction=reduction,
+            stage1_model=mode_key,
+            w_lr=w_lr,
+            w_xgb=w_xgb,
+            device_name=device_name,
+            random_state=random_state,
+        )
+        m_ts = gr.tuned_metrics
+        rows.append(
+            {
+                "Model": two_stage_label,
+                "TP": m_ts.tp,
+                "TN": m_ts.tn,
+                "FP": m_ts.fp,
+                "FN": m_ts.fn,
+                "Precision": round(m_ts.precision, 4),
+                "Recall": round(m_ts.recall, 4),
+                "F1": round(m_ts.f1, 4),
+                "ROC-AUC": round(m_ts.roc_auc, 4),
+                "PR-AUC": round(m_ts.pr_auc, 4),
+                "Runtime_s": round(gr.runtime_s, 4),
+                "Threshold": round(gr.tuned_threshold, 4),
+                "Expected_Cost": round(gr.tuned_cost, 4),
+                "Escalation_Rate": round(gr.escalation_rate, 4),
+                "Fallback_Count": gr.fallback_count,
+                "P95_Latency_ms": round(gr.p95_latency_ms, 4),
+            }
+        )
+
+    return rows
+
+
+def format_stage1_ensemble_comparison_table(rows: list[dict[str, object]]) -> str:
+    """Format side-by-side comparison of LR, XGBoost, Soft Voting, and Two-Stage hybrids."""
+    headers = [
+        "Model",
+        "PR-AUC",
+        "ROC-AUC",
+        "Precision",
+        "Recall",
+        "F1",
+        "FP",
+        "FN",
+        "Expected_Cost",
+        "Runtime_s",
+        "P95_Latency_ms",
+        "Escalation_Rate",
+    ]
+    str_rows = [
+        [
+            str(r["Model"]),
+            f"{float(r['PR-AUC']):.4f}",
+            f"{float(r['ROC-AUC']):.4f}",
+            f"{float(r['Precision']):.4f}",
+            f"{float(r['Recall']):.4f}",
+            f"{float(r['F1']):.4f}",
+            f"{int(r['FP'])}",
+            f"{int(r['FN'])}",
+            f"{float(r['Expected_Cost']):.1f}",
+            f"{float(r['Runtime_s']):.4f}",
+            f"{float(r['P95_Latency_ms']):.3f}",
+            f"{float(r['Escalation_Rate']):.4f}",
+        ]
+        for r in rows
+    ]
+    widths = [
+        max(len(headers[col]), *(len(row[col]) for row in str_rows))
+        for col in range(len(headers))
+    ]
+
+    def _fmt(values: list[str]) -> str:
+        return " | ".join(
+            val.ljust(widths[i]) if i == 0 else val.rjust(widths[i])
+            for i, val in enumerate(values)
+        )
+
+    sep = "-+-".join("-" * w for w in widths)
+    return "\n".join([_fmt(headers), sep, *(_fmt(r) for r in str_rows)])
+
+
 def build_combined_deliverables_dataframe(
     base_df: pd.DataFrame,
     y_test: np.ndarray,
@@ -374,6 +545,7 @@ def build_combined_deliverables_dataframe(
     guardrail: GuardrailBenchmarkResult,
     reduction_comparison: list[ReductionComparisonEntry] | None = None,
     active_reduction: str = "pca",
+    ensemble_rows: list[dict[str, object]] | None = None,
 ) -> pd.DataFrame:
     """Combine core 500-sample benchmark, alternate 4-feature reduction, and Guardrailed rows."""
     enriched_rows: list[dict[str, object]] = []
@@ -462,6 +634,10 @@ def build_combined_deliverables_dataframe(
             }
         )
 
+    if ensemble_rows:
+        for extra_row in ensemble_rows:
+            enriched_rows.append(dict(extra_row))
+
     return pd.DataFrame(enriched_rows)
 
 
@@ -473,6 +649,9 @@ def run_benchmark_and_save(
     n_layers: int = 2,
     kernel_mode: str = "auto",
     reduction: str = "pca",
+    stage1_model: str = "logreg",
+    w_lr: float = 0.5,
+    w_xgb: float = 0.5,
     device_name: str = "lightning.qubit",
     low_thresh: float | None = None,
     high_thresh: float | None = None,
@@ -542,6 +721,28 @@ def run_benchmark_and_save(
         n_layers=n_layers,
         kernel_mode=kernel_mode,
         reduction=reduction,
+        stage1_model=stage1_model,
+        w_lr=w_lr,
+        w_xgb=w_xgb,
+        device_name=device_name,
+        random_state=random_state,
+    )
+
+    ensemble_rows = run_stage1_ensemble_comparison(
+        X_train=X_train_sub,
+        y_train=y_train_sub,
+        X_test=X_test_sub,
+        y_test=y_test_sub,
+        fn_cost=fn_cost,
+        fp_cost=fp_cost,
+        low_band=low_band,
+        high_band=high_band,
+        timeout_s=timeout_s,
+        w_lr=w_lr,
+        w_xgb=w_xgb,
+        n_layers=n_layers,
+        kernel_mode=kernel_mode,
+        reduction=reduction,
         device_name=device_name,
         random_state=random_state,
     )
@@ -569,6 +770,10 @@ def run_benchmark_and_save(
         log_path=guardrail_log_path,
         reduction_comparison=suite.reduction_comparison,
     )
+    print()
+    print("=== Stage-1 Classical & Soft-Voting Ensemble vs. Two-Stage QSVM Hybrids ===")
+    print(format_stage1_ensemble_comparison_table(ensemble_rows))
+    logger.info("Stage-1 ensemble comparison: %s", json.dumps(ensemble_rows, sort_keys=True))
 
     combined_df = build_combined_deliverables_dataframe(
         base_df=base_df,
@@ -577,6 +782,7 @@ def run_benchmark_and_save(
         guardrail=guardrail,
         reduction_comparison=suite.reduction_comparison,
         active_reduction=suite.reduction,
+        ensemble_rows=ensemble_rows,
     )
     combined_df.to_csv(results_csv_path, index=False)
 
@@ -605,6 +811,13 @@ def parse_args() -> argparse.Namespace:
         choices=list(VALID_REDUCTION_MODES),
         default="pca",
     )
+    parser.add_argument(
+        "--stage1-model",
+        choices=list(VALID_STAGE1_MODELS),
+        default="logreg",
+    )
+    parser.add_argument("--w-lr", type=float, default=0.5)
+    parser.add_argument("--w-xgb", type=float, default=0.5)
     parser.add_argument("--device", default="lightning.qubit")
     parser.add_argument("--low-thresh", type=float, default=None)
     parser.add_argument("--high-thresh", type=float, default=None)
@@ -624,6 +837,9 @@ def main() -> None:
         n_layers=args.n_layers,
         kernel_mode=args.kernel_mode,
         reduction=args.reduction,
+        stage1_model=args.stage1_model,
+        w_lr=args.w_lr,
+        w_xgb=args.w_xgb,
         device_name=args.device,
         low_thresh=args.low_thresh,
         high_thresh=args.high_thresh,
