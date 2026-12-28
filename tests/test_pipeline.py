@@ -379,6 +379,8 @@ def test_fastapi_post_score_schema_reason_codes_and_shadow_audit(
         "fallback_used",
         "latency_ms",
         "reason_codes",
+        "circuit_state",
+        "idempotent_replay",
     }
 
     with TestClient(test_app) as client:

@@ -13,16 +13,21 @@ Exposes:
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+import copy
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import partial
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import queue
+import re
 import threading
+import time
 from typing import Any, Callable
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request
@@ -30,7 +35,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 import joblib
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sklearn.feature_selection import SelectKBest, mutual_info_classif
 from sklearn.preprocessing import RobustScaler
 import uvicorn
@@ -42,12 +47,14 @@ from data_and_baselines import (
     prepare_stratified_splits,
 )
 from field_guardrails import (
+    CircuitBreaker,
     compute_two_stage_oof_probabilities,
     fit_calibrated_classical_stage1,
     score_with_fallback,
     tune_threshold_for_cost,
 )
 from qsvm_fraud import (
+    DEFAULT_CREDITCARD_FEATURE_NAMES,
     N_QUBITS,
     Stage2QuantumSVM,
     build_quantum_kernel_components,
@@ -58,7 +65,150 @@ WORKSPACE_DIR = Path(__file__).resolve().parent
 DEFAULT_ARTIFACT_PATH = WORKSPACE_DIR / "artifacts" / "two_stage_artifacts.joblib"
 DEFAULT_SHADOW_AUDIT_PATH = WORKSPACE_DIR / "shadow_audit.jsonl"
 
+FORBIDDEN_PII_KEYS: frozenset[str] = frozenset(
+    {
+        "card_number",
+        "cardnumber",
+        "card_num",
+        "cc_number",
+        "credit_card",
+        "credit_card_number",
+        "pan",
+        "primary_account_number",
+        "cvv",
+        "cvc",
+        "cvv2",
+        "csc",
+        "security_code",
+        "pin",
+        "expiry",
+        "expiration",
+        "exp_date",
+        "ssn",
+        "social_security",
+        "social_security_number",
+        "tax_id",
+        "email",
+        "email_address",
+        "phone",
+        "phone_number",
+        "mobile",
+        "name",
+        "full_name",
+        "first_name",
+        "last_name",
+        "cardholder",
+        "cardholder_name",
+        "address",
+        "street",
+        "zip",
+        "zipcode",
+        "postal_code",
+        "dob",
+        "date_of_birth",
+        "iban",
+        "routing_number",
+        "account_number",
+        "ip_address",
+    }
+)
+CANONICAL_FEATURE_KEYS_LOWER: frozenset[str] = frozenset(
+    name.lower() for name in DEFAULT_CREDITCARD_FEATURE_NAMES
+)
+DECLARED_REQUEST_KEYS: frozenset[str] = frozenset(
+    {
+        "features",
+        "transaction",
+        "transactions",
+        "data",
+        "inputs",
+        "instances",
+        "pre_scaled",
+        "shadow_mode",
+        "threshold",
+        "low_band",
+        "high_band",
+        "timeout_s",
+        "transaction_id",
+        "sample",
+        "samples",
+        "input",
+        "records",
+        "x",
+        "values",
+    }
+)
+
 logger = logging.getLogger("serve_api")
+
+
+def _normalize_key(key: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", str(key).strip().lower()).strip("_")
+
+
+class IdempotencyStore:
+    """Thread-safe bounded in-memory TTL cache for idempotent transaction scoring."""
+
+    def __init__(
+        self,
+        ttl_s: float = 300.0,
+        max_entries: int = 10_000,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if ttl_s <= 0.0:
+            raise ValueError(f"ttl_s must be positive; got {ttl_s}.")
+        if max_entries < 1:
+            raise ValueError(f"max_entries must be >= 1; got {max_entries}.")
+        self.ttl_s = float(ttl_s)
+        self.max_entries = int(max_entries)
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
+
+    def _evict_expired_locked(self, now: float) -> None:
+        expired_keys = [
+            key for key, (expires_at, _) in self._entries.items() if now >= expires_at
+        ]
+        for key in expired_keys:
+            self._entries.pop(key, None)
+
+    def get(self, transaction_id: str) -> dict[str, Any] | None:
+        """Return cached decision payload with ``idempotent_replay=True`` if unexpired."""
+        now = self._clock()
+        with self._lock:
+            entry = self._entries.get(transaction_id)
+            if entry is None:
+                return None
+            expires_at, payload = entry
+            if now >= expires_at:
+                self._entries.pop(transaction_id, None)
+                return None
+            replay = copy.deepcopy(payload)
+
+        replay["idempotent_replay"] = True
+        if "results" in replay and isinstance(replay["results"], list):
+            for item in replay["results"]:
+                if isinstance(item, dict):
+                    item["idempotent_replay"] = True
+        return replay
+
+    def put(self, transaction_id: str, response_payload: dict[str, Any]) -> None:
+        """Store a JSON-compatible decision payload under ``transaction_id`` with TTL."""
+        now = self._clock()
+        stored = copy.deepcopy(response_payload)
+        with self._lock:
+            self._evict_expired_locked(now)
+            if transaction_id in self._entries:
+                self._entries.pop(transaction_id, None)
+            while len(self._entries) >= self.max_entries:
+                self._entries.popitem(last=False)
+            self._entries[transaction_id] = (now + self.ttl_s, stored)
+
+    def __len__(self) -> int:
+        now = self._clock()
+        with self._lock:
+            self._evict_expired_locked(now)
+            return len(self._entries)
 
 
 @dataclass
@@ -78,6 +228,9 @@ class LoadedTwoStageBundle:
     ref_medians: np.ndarray
     ref_iqrs: np.ndarray
     top_mi_indices: list[int]
+    circuit_breaker: CircuitBreaker = field(
+        default_factory=lambda: CircuitBreaker(failure_threshold=3, cooldown_s=30.0)
+    )
 
 
 class NonBlockingShadowAuditor:
@@ -362,25 +515,121 @@ DEFAULT_EXAMPLE_FEATURES: list[float] = [
 ]
 
 
-class ScoreRequest(BaseModel):
-    """Flexible single-transaction or batch scoring request payload.
+def _validate_numeric_scalar(value: Any, label: str) -> float:
+    """Validate that ``value`` is a finite real number (rejecting bool, None, NaN, Inf)."""
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{label} must be a finite number; got {value!r}.")
+    try:
+        num = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be numeric; got {value!r}.") from exc
+    if not math.isfinite(num):
+        raise ValueError(f"{label} must be finite (NaN/Inf rejected); got {value!r}.")
+    return num
 
-    Supports:
-      - ``{"features": [30 floats], "shadow_mode": true}`` (or 28 ``V1..V28`` floats)
-      - ``{"features": {"V14": -4.29, "V17": -2.83, "Amount": 149.62}, "shadow_mode": true}``
-      - Top-level flat feature dicts: ``{"V14": -4.29, "Amount": 149.62, "shadow_mode": true}``
-      - Batch payloads via ``transactions`` / ``features`` / ``instances`` / ``inputs`` / ``data``
-    """
+
+def _scan_for_pii_and_nonfinite(node: Any, path: str = "body") -> None:
+    """Recursively reject forbidden card/PII keys and NaN/Inf floats before scoring."""
+    if isinstance(node, float) and not math.isfinite(node):
+        raise ValueError(f"Non-finite float (NaN/Inf) at '{path}' is not allowed.")
+    if isinstance(node, dict):
+        for raw_k, val in node.items():
+            key_str = str(raw_k)
+            norm_k = _normalize_key(key_str)
+            if norm_k in FORBIDDEN_PII_KEYS:
+                raise ValueError(
+                    f"Forbidden raw card/PII key '{key_str}' rejected by PII guard before scoring/logging."
+                )
+            _scan_for_pii_and_nonfinite(val, path=f"{path}.{key_str}")
+    elif isinstance(node, list):
+        for idx, item in enumerate(node):
+            _scan_for_pii_and_nonfinite(item, path=f"{path}[{idx}]")
+
+
+def _validate_feature_payload_structure(
+    feature_obj: Any,
+    pre_scaled: bool | None,
+    expected_len: int = 30,
+) -> None:
+    """Strictly validate feature vector length, finiteness, keys, and non-negative Amount."""
+    enforce_raw_amount = pre_scaled is not True
+
+    def _check_dict_tx(tx_dict: dict[str, Any], label: str) -> None:
+        if len(tx_dict) == 0:
+            raise ValueError(f"{label} feature dictionary cannot be empty.")
+        for raw_k, raw_v in tx_dict.items():
+            key_str = str(raw_k)
+            norm_k = _normalize_key(key_str)
+            if norm_k in FORBIDDEN_PII_KEYS:
+                raise ValueError(
+                    f"Forbidden raw card/PII key '{key_str}' rejected by PII guard."
+                )
+            if key_str.strip().lower() not in CANONICAL_FEATURE_KEYS_LOWER:
+                raise ValueError(
+                    f"Unrecognized feature key '{key_str}'. Expected credit-card features "
+                    f"[Time, V1..V28, Amount]."
+                )
+            num_val = _validate_numeric_scalar(raw_v, f"{label}.{key_str}")
+            if enforce_raw_amount and key_str.strip().lower() == "amount" and num_val < 0.0:
+                raise ValueError(
+                    f"Transaction Amount cannot be negative; got {num_val}."
+                )
+
+    def _check_vec_tx(tx_vec: list[Any], label: str) -> None:
+        if len(tx_vec) != expected_len:
+            raise ValueError(
+                f"{label} must contain exactly {expected_len} features "
+                f"([Time, V1..V28, Amount]); got length {len(tx_vec)}."
+            )
+        parsed = [
+            _validate_numeric_scalar(v, f"{label}[{i}]") for i, v in enumerate(tx_vec)
+        ]
+        if enforce_raw_amount and parsed[-1] < 0.0:
+            raise ValueError(
+                f"Transaction Amount (index {expected_len - 1}) cannot be negative; "
+                f"got {parsed[-1]}."
+            )
+
+    if isinstance(feature_obj, dict):
+        _check_dict_tx(feature_obj, "transaction")
+        return
+
+    if isinstance(feature_obj, list):
+        if len(feature_obj) == 0:
+            raise ValueError("Feature list cannot be empty.")
+        first = feature_obj[0]
+        if isinstance(first, dict):
+            for idx, item in enumerate(feature_obj):
+                if not isinstance(item, dict):
+                    raise ValueError(f"Mixed batch types at index {idx}; expected dict.")
+                _check_dict_tx(item, f"transactions[{idx}]")
+            return
+        if isinstance(first, list):
+            for idx, item in enumerate(feature_obj):
+                if not isinstance(item, list):
+                    raise ValueError(f"Mixed batch types at index {idx}; expected list.")
+                _check_vec_tx(item, f"transactions[{idx}]")
+            return
+        _check_vec_tx(feature_obj, "features")
+        return
+
+    raise ValueError("Transaction features must be a 30-float list, feature dict, or batch list.")
+
+
+class ScoreRequest(BaseModel):
+    """Strict, PII-guarded single-transaction or batch scoring request payload."""
 
     model_config = ConfigDict(
         extra="allow",
         json_schema_extra={
             "examples": [
                 {
+                    "transaction_id": "tx-2026-0001",
                     "features": DEFAULT_EXAMPLE_FEATURES,
                     "shadow_mode": False,
                 },
                 {
+                    "transaction_id": "tx-2026-0002",
                     "features": {
                         "Time": 406.0,
                         "V10": -2.7723,
@@ -395,6 +644,12 @@ class ScoreRequest(BaseModel):
         },
     )
 
+    transaction_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=256,
+        description="Optional idempotency key cached for ttl_s=300s to deduplicate retries.",
+    )
     features: (
         list[float]
         | list[list[float]]
@@ -404,8 +659,8 @@ class ScoreRequest(BaseModel):
     ) = Field(
         default=None,
         description=(
-            "Single transaction (30 floats [Time, V1..V28, Amount], 28 floats [V1..V28], "
-            "or full/partial feature dict) or a 2D batch of transactions."
+            "Single transaction (30 floats [Time, V1..V28, Amount] or full/partial feature dict) "
+            "or a 2D batch of transactions."
         ),
     )
     transaction: list[float] | dict[str, float] | None = Field(
@@ -414,7 +669,7 @@ class ScoreRequest(BaseModel):
     )
     transactions: list[list[float]] | list[dict[str, float]] | None = Field(
         default=None,
-        description="Batch of transaction vectors or feature dictionaries.",
+        description="Batch of 30-float transaction vectors or feature dictionaries.",
     )
     data: Any = Field(default=None, description="Optional alias for features/transactions.")
     inputs: Any = Field(default=None, description="Optional alias for features/transactions.")
@@ -429,20 +684,91 @@ class ScoreRequest(BaseModel):
     )
     threshold: float | None = Field(
         default=None,
+        allow_inf_nan=False,
         description="Optional decision threshold override (defaults to artifact tuned_threshold).",
     )
     low_band: float | None = Field(
         default=None,
+        allow_inf_nan=False,
         description="Optional Stage-2 escalation lower probability bound (default: 0.20).",
     )
     high_band: float | None = Field(
         default=None,
+        allow_inf_nan=False,
         description="Optional Stage-2 escalation upper probability bound (default: 0.80).",
     )
     timeout_s: float | None = Field(
         default=None,
+        allow_inf_nan=False,
         description="Optional Stage-2 QSVM timeout in seconds (default: 2.0).",
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def validate_pii_finiteness_and_features(cls, raw_data: Any) -> Any:
+        if not isinstance(raw_data, dict):
+            return raw_data
+
+        # 1. Reject any forbidden card/PII keys or NaN/Inf anywhere in payload immediately.
+        _scan_for_pii_and_nonfinite(raw_data, path="body")
+
+        tx_id = raw_data.get("transaction_id")
+        if tx_id is not None:
+            if not isinstance(tx_id, str) or len(tx_id.strip()) == 0:
+                raise ValueError("transaction_id must be a non-empty string when provided.")
+
+        # Validate optional scalar tuning fields against NaN/Inf strings as well.
+        for opt_num_key in ("threshold", "low_band", "high_band", "timeout_s"):
+            if raw_data.get(opt_num_key) is not None:
+                _validate_numeric_scalar(raw_data[opt_num_key], opt_num_key)
+
+        pre_scaled_flag = raw_data.get("pre_scaled")
+        if pre_scaled_flag is not None and not isinstance(pre_scaled_flag, bool):
+            raise ValueError("pre_scaled must be a boolean when provided.")
+
+        # 2. Check top-level extra keys: reject unrecognized non-feature fields.
+        top_feature_dict: dict[str, Any] = {}
+        for k, v in raw_data.items():
+            k_str = str(k)
+            if k_str in DECLARED_REQUEST_KEYS:
+                continue
+            if k_str.strip().lower() in CANONICAL_FEATURE_KEYS_LOWER:
+                top_feature_dict[k_str] = v
+            else:
+                raise ValueError(
+                    f"Unexpected request field '{k_str}'. Raw PII and unknown fields are rejected."
+                )
+
+        # 3. Locate active feature payload and enforce non-empty, exact 30-feature length,
+        # finite numeric values, and non-negative raw Amount.
+        primary_candidates = [
+            raw_data.get("transactions"),
+            raw_data.get("instances"),
+            raw_data.get("transaction"),
+            raw_data.get("features"),
+            raw_data.get("inputs"),
+            raw_data.get("data"),
+            *(
+                raw_data.get(alias)
+                for alias in ("sample", "samples", "input", "records", "x", "values")
+            ),
+        ]
+        chosen_payload = next((item for item in primary_candidates if item is not None), None)
+        if chosen_payload is None:
+            if top_feature_dict:
+                chosen_payload = top_feature_dict
+            else:
+                raise ValueError(
+                    "Missing transaction features. Provide 'features' (30 floats or feature dict) "
+                    "or 'transactions' (batch)."
+                )
+
+        _validate_feature_payload_structure(
+            chosen_payload,
+            pre_scaled=pre_scaled_flag,
+            expected_len=len(DEFAULT_CREDITCARD_FEATURE_NAMES),
+        )
+        return raw_data
 
 
 class SingleScoreResponse(BaseModel):
@@ -454,6 +780,8 @@ class SingleScoreResponse(BaseModel):
     fallback_used: bool
     latency_ms: float
     reason_codes: list[str]
+    circuit_state: str
+    idempotent_replay: bool = False
 
 
 class BatchScoreResponse(BaseModel):
@@ -464,6 +792,8 @@ class BatchScoreResponse(BaseModel):
     escalation_rate: float
     fallback_count: int
     p95_latency_ms: float
+    circuit_state: str
+    idempotent_replay: bool = False
 
 
 def _coerce_input_matrix(
@@ -611,19 +941,21 @@ def _coerce_input_matrix(
             detail=f"Could not parse numeric feature array: {exc}",
         ) from exc
 
-    if X_mat.ndim == 2 and X_mat.shape[1] == n_expected - 2 and n_expected == 30:
-        X_mat = _expand_28_to_30(X_mat)
-
     if X_mat.ndim != 2 or X_mat.shape[1] != n_expected:
         raise HTTPException(
             status_code=422,
             detail=(
-                f"Expected {n_expected} features ([Time, V1..V28, Amount]), 28 features ([V1..V28]), "
+                f"Expected {n_expected} features ([Time, V1..V28, Amount]) "
                 f"or a named feature dict; got shape {X_mat.shape}."
             ),
         )
     if not np.all(np.isfinite(X_mat)):
         raise HTTPException(status_code=422, detail="Input features must be finite numbers.")
+    if req.pre_scaled is not True and bool(np.any(X_mat[:, -1] < 0.0)):
+        raise HTTPException(
+            status_code=422,
+            detail="Transaction Amount cannot be negative.",
+        )
 
     if req.pre_scaled is False:
         should_scale = True
@@ -692,6 +1024,8 @@ def _build_reason_codes(
 def create_app(
     artifact_path: Path | None = None,
     shadow_audit_path: Path | None = None,
+    circuit_breaker: CircuitBreaker | None = None,
+    idempotency_store: IdempotencyStore | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI scoring application."""
     resolved_artifact = Path(
@@ -703,8 +1037,13 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app_instance: FastAPI):
-        app_instance.state.bundle = load_two_stage_artifacts(resolved_artifact)
+        loaded = load_two_stage_artifacts(resolved_artifact)
+        if circuit_breaker is not None:
+            loaded.circuit_breaker = circuit_breaker
+        app_instance.state.bundle = loaded
         app_instance.state.shadow_auditor = NonBlockingShadowAuditor(resolved_audit)
+        if app_instance.state.idempotency_store is None:
+            app_instance.state.idempotency_store = idempotency_store or IdempotencyStore()
         try:
             yield
         finally:
@@ -717,32 +1056,57 @@ def create_app(
 
     app_instance = FastAPI(
         title="Unisys Challenge 07 — Two-Stage Quantum-Classical Fraud Scoring API",
-        version="1.0.0",
+        version="1.1.0",
         lifespan=lifespan,
     )
     app_instance.state.artifact_path = resolved_artifact
     app_instance.state.shadow_audit_path = resolved_audit
     app_instance.state.bundle = None
     app_instance.state.shadow_auditor = None
+    app_instance.state.idempotency_store = idempotency_store
 
-    def _get_bundle_and_auditor() -> tuple[LoadedTwoStageBundle, NonBlockingShadowAuditor]:
+    def _get_runtime_components() -> tuple[
+        LoadedTwoStageBundle, NonBlockingShadowAuditor, IdempotencyStore
+    ]:
         if app_instance.state.bundle is None:
-            app_instance.state.bundle = load_two_stage_artifacts(app_instance.state.artifact_path)
+            loaded = load_two_stage_artifacts(app_instance.state.artifact_path)
+            if circuit_breaker is not None:
+                loaded.circuit_breaker = circuit_breaker
+            app_instance.state.bundle = loaded
         if app_instance.state.shadow_auditor is None:
             app_instance.state.shadow_auditor = NonBlockingShadowAuditor(
                 app_instance.state.shadow_audit_path
             )
-        return app_instance.state.bundle, app_instance.state.shadow_auditor
+        if app_instance.state.idempotency_store is None:
+            app_instance.state.idempotency_store = IdempotencyStore()
+        return (
+            app_instance.state.bundle,
+            app_instance.state.shadow_auditor,
+            app_instance.state.idempotency_store,
+        )
+
+    def _sanitize_json_error_tree(obj: Any) -> Any:
+        """Recursively sanitize non-finite floats and Exception objects for JSONResponse."""
+        if isinstance(obj, float):
+            return repr(obj) if not math.isfinite(obj) else obj
+        if isinstance(obj, dict):
+            return {str(k): _sanitize_json_error_tree(v) for k, v in obj.items()}
+        if isinstance(obj, (list, tuple)):
+            return [_sanitize_json_error_tree(item) for item in obj]
+        if isinstance(obj, BaseException):
+            return str(obj)
+        return obj
 
     @app_instance.exception_handler(RequestValidationError)
     async def validation_exception_handler(
         _request: Request,
         exc: RequestValidationError,
     ) -> JSONResponse:
+        safe_errors = _sanitize_json_error_tree(exc.errors())
         return JSONResponse(
             status_code=422,
             content={
-                "detail": exc.errors(),
+                "detail": safe_errors,
                 "expected_payload_examples": {
                     "single_vector": {
                         "features": "[30 floats: Time, V1..V28, Amount]",
@@ -762,7 +1126,7 @@ def create_app(
 
     @app_instance.get("/health")
     def health() -> dict[str, Any]:
-        bundle, _ = _get_bundle_and_auditor()
+        bundle, _, idem_store = _get_runtime_components()
         return {
             "status": "ok",
             "reduction": bundle.reduction,
@@ -771,6 +1135,8 @@ def create_app(
             "high_band": bundle.high_band,
             "timeout_s": bundle.timeout_s,
             "n_features": len(bundle.feature_names),
+            "circuit_state": bundle.circuit_breaker.state,
+            "idempotency_cache_size": len(idem_store),
         }
 
     @app_instance.post(
@@ -816,14 +1182,22 @@ def create_app(
         ),
         shadow_mode: bool | None = Query(default=None),
     ) -> SingleScoreResponse | BatchScoreResponse:
-        bundle, shadow_auditor = _get_bundle_and_auditor()
+        bundle, shadow_auditor, idem_store = _get_runtime_components()
         if isinstance(payload, list):
-            if len(payload) > 0 and isinstance(payload[0], (list, dict)):
-                req = ScoreRequest(transactions=payload)
-            else:
-                req = ScoreRequest(features=payload)
+            try:
+                _scan_for_pii_and_nonfinite(payload, path="body")
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            try:
+                if len(payload) > 0 and isinstance(payload[0], (list, dict)):
+                    req = ScoreRequest(transactions=payload)
+                else:
+                    req = ScoreRequest(features=payload)
+            except Exception as exc:  # noqa: BLE001
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
         else:
             req = payload
+
         effective_shadow = req.shadow_mode if shadow_mode is None else bool(shadow_mode)
         threshold = float(bundle.tuned_threshold if req.threshold is None else req.threshold)
         low_band = float(bundle.low_band if req.low_band is None else req.low_band)
@@ -839,6 +1213,15 @@ def create_app(
             raise HTTPException(status_code=422, detail="timeout_s must be positive.")
 
         X_scaled, is_batch = _coerce_input_matrix(req, bundle)
+
+        tx_id = req.transaction_id.strip() if req.transaction_id is not None else None
+        if tx_id:
+            cached_replay = idem_store.get(tx_id)
+            if cached_replay is not None:
+                if "results" in cached_replay:
+                    return BatchScoreResponse(**cached_replay)
+                return SingleScoreResponse(**cached_replay)
+
         fallback_res = score_with_fallback(
             X_scaled,
             bundle.stage1_clf,
@@ -849,6 +1232,7 @@ def create_app(
             feature_names=bundle.feature_names,
             threshold=threshold,
             shadow_mode=effective_shadow,
+            circuit_breaker=bundle.circuit_breaker,
         )
 
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -860,6 +1244,11 @@ def create_app(
             escalated = bool(fallback_res.escalated_mask[i])
             fb_used = bool(fallback_res.fallback_mask[i])
             lat_ms = float(fallback_res.latencies_ms[i])
+            c_state = (
+                fallback_res.circuit_states[i]
+                if i < len(fallback_res.circuit_states)
+                else fallback_res.circuit_state
+            )
             raw_margin = float(fallback_res.qsvm_decision_margins[i])
             margin_opt = round(raw_margin, 6) if np.isfinite(raw_margin) else None
             pred = int(prob >= threshold)
@@ -880,6 +1269,8 @@ def create_app(
                 fallback_used=fb_used,
                 latency_ms=round(lat_ms, 4),
                 reason_codes=reasons,
+                circuit_state=c_state,
+                idempotent_replay=False,
             )
             items.append(item)
 
@@ -887,6 +1278,7 @@ def create_app(
                 shadow_auditor.enqueue(
                     {
                         "timestamp": now_iso,
+                        "transaction_id": tx_id,
                         "shadow_mode": True,
                         "batch_index": i,
                         "prediction": item.prediction,
@@ -896,21 +1288,30 @@ def create_app(
                         "threshold": round(threshold, 6),
                         "stage_used": item.stage_used,
                         "fallback_used": item.fallback_used,
+                        "circuit_state": item.circuit_state,
                         "latency_ms": item.latency_ms,
                         "reason_codes": item.reason_codes,
                     }
                 )
 
         if not is_batch:
-            return items[0]
+            single_resp = items[0]
+            if tx_id:
+                idem_store.put(tx_id, single_resp.model_dump())
+            return single_resp
 
-        return BatchScoreResponse(
+        batch_resp = BatchScoreResponse(
             results=items,
             count=len(items),
             escalation_rate=round(fallback_res.escalation_rate, 6),
             fallback_count=fallback_res.fallback_count,
             p95_latency_ms=round(fallback_res.p95_latency_ms, 4),
+            circuit_state=fallback_res.circuit_state,
+            idempotent_replay=False,
         )
+        if tx_id:
+            idem_store.put(tx_id, batch_resp.model_dump())
+        return batch_resp
 
     return app_instance
 
@@ -945,6 +1346,8 @@ def run_api_smoke_test() -> None:
         "fallback_used",
         "latency_ms",
         "reason_codes",
+        "circuit_state",
+        "idempotent_replay",
     }
 
     with TestClient(test_app) as client:
@@ -1020,11 +1423,11 @@ def run_api_smoke_test() -> None:
         assert r_flat.status_code == 200, r_flat.text
         assert "SHADOW_MODE_AUDIT" in r_flat.json()["reason_codes"]
 
-        r_28 = client.post(
+        r_wrong_len = client.post(
             "/score",
             json={"features": [0.0] * 28, "shadow_mode": False},
         )
-        assert r_28.status_code == 200, r_28.text
+        assert r_wrong_len.status_code == 422, r_wrong_len.text
 
         r_raw_list = client.post(
             "/score?shadow_mode=true",

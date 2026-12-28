@@ -19,6 +19,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeou
 from dataclasses import dataclass, field
 import logging
 from pathlib import Path
+import threading
 import time
 from typing import Any, Callable
 import warnings
@@ -51,6 +52,135 @@ from qsvm_fraud import (
 logger = logging.getLogger("field_guardrails")
 
 
+class CircuitBreaker:
+    """Thread-safe Half-Open Circuit Breaker guarding Stage-2 QSVM inference.
+
+    States:
+      - ``CLOSED``: Normal operation; gray-zone transactions route to Stage-2 QSVM.
+        After ``failure_threshold`` consecutive timeouts/exceptions, trips to ``OPEN``.
+      - ``OPEN``: Fast-fails gray-zone transactions directly to Stage-1 classical
+        fallback without invoking Stage-2 QSVM or waiting for ``timeout_s``.
+        Transitions to ``HALF_OPEN`` once ``cooldown_s`` has elapsed.
+      - ``HALF_OPEN``: Allows exactly 1 probe transaction through to Stage-2 QSVM.
+        On probe success, resets to ``CLOSED``; on probe failure, re-opens for
+        another ``cooldown_s`` window.
+    """
+
+    CLOSED = "CLOSED"
+    OPEN = "OPEN"
+    HALF_OPEN = "HALF_OPEN"
+
+    def __init__(
+        self,
+        failure_threshold: int = 3,
+        cooldown_s: float = 30.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if failure_threshold < 1:
+            raise ValueError(f"failure_threshold must be >= 1; got {failure_threshold}.")
+        if cooldown_s <= 0.0:
+            raise ValueError(f"cooldown_s must be positive; got {cooldown_s}.")
+        self.failure_threshold = int(failure_threshold)
+        self.cooldown_s = float(cooldown_s)
+        self._clock = clock
+        self._lock = threading.RLock()
+        self._state: str = self.CLOSED
+        self._consecutive_failures: int = 0
+        self._opened_at: float | None = None
+        self._half_open_probe_in_flight: bool = False
+        self.transitions: list[tuple[str, str, str]] = []
+
+    def _transition(self, new_state: str, reason: str) -> None:
+        prev_state = self._state
+        if prev_state == new_state:
+            return
+        self._state = new_state
+        self.transitions.append((prev_state, new_state, reason))
+        log_fn = logger.warning if new_state == self.OPEN else logger.info
+        log_fn(
+            "CircuitBreaker state transition: %s -> %s (%s)",
+            prev_state,
+            new_state,
+            reason,
+        )
+
+    def _refresh_cooldown_locked(self) -> None:
+        if self._state == self.OPEN and self._opened_at is not None:
+            elapsed = self._clock() - self._opened_at
+            if elapsed >= self.cooldown_s:
+                self._half_open_probe_in_flight = False
+                self._transition(
+                    self.HALF_OPEN,
+                    f"cooldown {elapsed:.2f}s >= {self.cooldown_s:.2f}s elapsed",
+                )
+
+    @property
+    def state(self) -> str:
+        """Current circuit state (checking whether an OPEN cooldown has expired)."""
+        with self._lock:
+            self._refresh_cooldown_locked()
+            return self._state
+
+    @property
+    def consecutive_failures(self) -> int:
+        """Current count of consecutive Stage-2 failures."""
+        with self._lock:
+            return self._consecutive_failures
+
+    def allow_request(self) -> tuple[bool, str]:
+        """Determine whether a gray-zone transaction may call Stage-2 QSVM.
+
+        Returns ``(allowed, current_state)``. In ``HALF_OPEN``, only 1 probe
+        request is permitted through at a time.
+        """
+        with self._lock:
+            self._refresh_cooldown_locked()
+            if self._state == self.CLOSED:
+                return True, self.CLOSED
+            if self._state == self.OPEN:
+                return False, self.OPEN
+            # HALF_OPEN: allow exactly 1 probe transaction through.
+            if not self._half_open_probe_in_flight:
+                self._half_open_probe_in_flight = True
+                return True, self.HALF_OPEN
+            return False, self.HALF_OPEN
+
+    def record_success(self) -> str:
+        """Record a successful Stage-2 QSVM call, resetting HALF_OPEN -> CLOSED."""
+        with self._lock:
+            self._consecutive_failures = 0
+            self._half_open_probe_in_flight = False
+            self._opened_at = None
+            if self._state != self.CLOSED:
+                self._transition(self.CLOSED, "Stage-2 QSVM probe succeeded")
+            return self._state
+
+    def record_failure(self, reason: str = "Stage-2 failure") -> str:
+        """Record a Stage-2 timeout or exception, tripping or re-opening the circuit."""
+        with self._lock:
+            self._half_open_probe_in_flight = False
+            if self._state == self.HALF_OPEN:
+                self._consecutive_failures = max(
+                    self._consecutive_failures + 1, self.failure_threshold
+                )
+                self._opened_at = self._clock()
+                self._transition(
+                    self.OPEN,
+                    f"HALF_OPEN probe failed ({reason}); re-opening for {self.cooldown_s:.1f}s",
+                )
+                return self._state
+
+            self._consecutive_failures += 1
+            if self._state == self.CLOSED and self._consecutive_failures >= self.failure_threshold:
+                self._opened_at = self._clock()
+                self._transition(
+                    self.OPEN,
+                    f"{self._consecutive_failures} consecutive failures ({reason}); "
+                    f"cooldown={self.cooldown_s:.1f}s",
+                )
+            return self._state
+
+
 @dataclass(frozen=True)
 class FallbackScoreResult:
     """Outputs and operational telemetry from gray-zone QSVM scoring with fallback."""
@@ -72,6 +202,8 @@ class FallbackScoreResult:
     qsvm_decision_margins: np.ndarray = field(
         default_factory=lambda: np.empty(0, dtype=float)
     )
+    circuit_states: list[str] = field(default_factory=list)
+    circuit_state: str = CircuitBreaker.CLOSED
 
 
 @dataclass(frozen=True)
@@ -274,6 +406,9 @@ def score_with_fallback(
     feature_names: list[str] | None = None,
     threshold: float | None = None,
     shadow_mode: bool = False,
+    circuit_breaker: CircuitBreaker | None = None,
+    failure_threshold: int = 3,
+    cooldown_s: float = 30.0,
 ) -> FallbackScoreResult:
     """Wrap Stage-2 QSVM inference with a gray-zone band, timeout guard, and fallback.
 
@@ -316,6 +451,12 @@ def score_with_fallback(
     qsvm_decision_margins = np.full(n_samples, np.nan, dtype=float)
     per_sample_reasons: list[list[str]] = []
     fallback_reasons: list[str] = []
+    circuit_states: list[str] = []
+
+    cb = circuit_breaker or CircuitBreaker(
+        failure_threshold=failure_threshold,
+        cooldown_s=cooldown_s,
+    )
 
     resolved_coef = (
         np.asarray(stage1_coef, dtype=float).ravel()
@@ -337,81 +478,104 @@ def score_with_fallback(
             p_cls = float(np.clip(p_cls, 0.0, 1.0))
             classical_prob[idx] = p_cls
 
+            fast_circuit_short_circuit = False
             if low_band <= p_cls <= high_band:
                 escalated_mask[idx] = True
-                q_t0 = time.perf_counter()
-                future = executor.submit(qsvm_scorer, x_row)
-                try:
-                    raw_q = future.result(timeout=timeout_s)
-                    q_elapsed = time.perf_counter() - q_t0
-                    if q_elapsed > timeout_s:
-                        raise TimeoutError(
-                            f"Stage-2 QSVM exceeded timeout ({q_elapsed:.4f}s > {timeout_s:.4f}s)"
-                        )
-                    if isinstance(raw_q, tuple) and len(raw_q) == 2:
-                        p_q = float(raw_q[0])
-                        q_margin = float(raw_q[1])
-                    else:
-                        p_q = float(np.asarray(raw_q, dtype=float).ravel()[0])
-                        p_clip = float(np.clip(p_q, 1e-6, 1.0 - 1e-6))
-                        q_margin = float(np.log(p_clip / (1.0 - p_clip)))
-                    if not (np.isfinite(p_q) and np.isfinite(q_margin)):
-                        raise ValueError(
-                            f"Non-finite QSVM output: prob={p_q}, margin={q_margin}"
-                        )
-                    p_q = float(np.clip(p_q, 0.0, 1.0))
-                    qsvm_decision_margins[idx] = q_margin
-                    y_prob[idx] = (1.0 - blend_weight) * p_cls + blend_weight * p_q
-                except (FuturesTimeoutError, TimeoutError) as exc:
+                allowed, pre_state = cb.allow_request()
+                if not allowed:
+                    # Circuit is OPEN (or HALF_OPEN probe busy): route immediately to
+                    # Stage-1 calibrated classical probability without waiting timeout_s.
+                    fast_circuit_short_circuit = True
                     fallback_mask[idx] = True
                     y_prob[idx] = p_cls
-                    reason = f"sample={idx}:timeout({timeout_s:.3f}s)"
+                    reason = f"sample={idx}:circuit_breaker_{pre_state.lower()}"
                     fallback_reasons.append(reason)
-                    logger.warning(
-                        "Stage-2 QSVM timeout on sample %d (%s); falling back to calibrated classical p=%.4f",
-                        idx,
-                        exc,
-                        p_cls,
-                    )
-                    # Abandon hung worker thread without blocking and replace executor.
-                    executor.shutdown(wait=False, cancel_futures=True)
-                    executor = ThreadPoolExecutor(max_workers=1)
-                except Exception as exc:  # noqa: BLE001
-                    fallback_mask[idx] = True
-                    y_prob[idx] = p_cls
-                    reason = f"sample={idx}:exception({type(exc).__name__})"
-                    fallback_reasons.append(reason)
-                    logger.warning(
-                        "Stage-2 QSVM exception on sample %d (%s: %s); falling back to calibrated classical p=%.4f",
-                        idx,
-                        type(exc).__name__,
-                        exc,
-                        p_cls,
-                    )
+                    circuit_states.append(pre_state)
+                else:
+                    q_t0 = time.perf_counter()
+                    future = executor.submit(qsvm_scorer, x_row)
+                    try:
+                        raw_q = future.result(timeout=timeout_s)
+                        q_elapsed = time.perf_counter() - q_t0
+                        if q_elapsed > timeout_s:
+                            raise TimeoutError(
+                                f"Stage-2 QSVM exceeded timeout ({q_elapsed:.4f}s > {timeout_s:.4f}s)"
+                            )
+                        if isinstance(raw_q, tuple) and len(raw_q) == 2:
+                            p_q = float(raw_q[0])
+                            q_margin = float(raw_q[1])
+                        else:
+                            p_q = float(np.asarray(raw_q, dtype=float).ravel()[0])
+                            p_clip = float(np.clip(p_q, 1e-6, 1.0 - 1e-6))
+                            q_margin = float(np.log(p_clip / (1.0 - p_clip)))
+                        if not (np.isfinite(p_q) and np.isfinite(q_margin)):
+                            raise ValueError(
+                                f"Non-finite QSVM output: prob={p_q}, margin={q_margin}"
+                            )
+                        p_q = float(np.clip(p_q, 0.0, 1.0))
+                        qsvm_decision_margins[idx] = q_margin
+                        y_prob[idx] = (1.0 - blend_weight) * p_cls + blend_weight * p_q
+                        post_state = cb.record_success()
+                        circuit_states.append(post_state)
+                    except (FuturesTimeoutError, TimeoutError) as exc:
+                        fallback_mask[idx] = True
+                        y_prob[idx] = p_cls
+                        reason = f"sample={idx}:timeout({timeout_s:.3f}s)"
+                        fallback_reasons.append(reason)
+                        post_state = cb.record_failure(f"timeout({timeout_s:.3f}s)")
+                        circuit_states.append(post_state)
+                        logger.warning(
+                            "Stage-2 QSVM timeout on sample %d (%s); circuit=%s; falling back to calibrated classical p=%.4f",
+                            idx,
+                            exc,
+                            post_state,
+                            p_cls,
+                        )
+                        # Abandon hung worker thread without blocking and replace executor.
+                        executor.shutdown(wait=False, cancel_futures=True)
+                        executor = ThreadPoolExecutor(max_workers=1)
+                    except Exception as exc:  # noqa: BLE001
+                        fallback_mask[idx] = True
+                        y_prob[idx] = p_cls
+                        reason = f"sample={idx}:exception({type(exc).__name__})"
+                        fallback_reasons.append(reason)
+                        post_state = cb.record_failure(f"exception({type(exc).__name__})")
+                        circuit_states.append(post_state)
+                        logger.warning(
+                            "Stage-2 QSVM exception on sample %d (%s: %s); circuit=%s; falling back to calibrated classical p=%.4f",
+                            idx,
+                            type(exc).__name__,
+                            exc,
+                            post_state,
+                            p_cls,
+                        )
             else:
                 y_prob[idx] = p_cls
+                circuit_states.append(cb.state)
 
             margin_val = (
                 float(qsvm_decision_margins[idx])
                 if np.isfinite(qsvm_decision_margins[idx])
                 else None
             )
-            per_sample_reasons.append(
-                build_dispute_reason_codes(
-                    x_scaled=x_row,
-                    classical_prob=p_cls,
-                    low_band=low_band,
-                    high_band=high_band,
-                    escalated=bool(escalated_mask[idx]),
-                    fallback_used=bool(fallback_mask[idx]),
-                    stage1_coef=resolved_coef,
-                    feature_names=feature_names,
-                    qsvm_decision_margin=margin_val,
-                    fraud_prob=float(y_prob[idx]),
-                    threshold=threshold,
-                    shadow_mode=shadow_mode,
-                )
+            codes = build_dispute_reason_codes(
+                x_scaled=x_row,
+                classical_prob=p_cls,
+                low_band=low_band,
+                high_band=high_band,
+                escalated=bool(escalated_mask[idx]),
+                fallback_used=bool(fallback_mask[idx]),
+                stage1_coef=resolved_coef,
+                feature_names=feature_names,
+                qsvm_decision_margin=margin_val,
+                fraud_prob=float(y_prob[idx]),
+                threshold=threshold,
+                shadow_mode=shadow_mode,
             )
+            if fast_circuit_short_circuit:
+                insert_pos = 2 if len(codes) >= 2 else len(codes)
+                codes.insert(insert_pos, "CIRCUIT_BREAKER_OPEN_FAST_FALLBACK")
+            per_sample_reasons.append(codes)
             latencies_ms[idx] = (time.perf_counter() - t_start) * 1000.0
     finally:
         executor.shutdown(wait=False, cancel_futures=True)
@@ -437,6 +601,8 @@ def score_with_fallback(
         fallback_reasons=fallback_reasons,
         reason_codes=per_sample_reasons,
         qsvm_decision_margins=qsvm_decision_margins,
+        circuit_states=circuit_states,
+        circuit_state=cb.state,
     )
 
 
