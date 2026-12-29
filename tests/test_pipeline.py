@@ -375,6 +375,8 @@ def test_fastapi_post_score_schema_reason_codes_and_shadow_audit(
     expected_keys = {
         "prediction",
         "fraud_prob",
+        "decision_tier",
+        "recommended_action",
         "stage_used",
         "fallback_used",
         "latency_ms",

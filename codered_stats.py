@@ -3,7 +3,7 @@
 
 Uses only the Python standard library (argparse, csv, os) so it runs immediately
 with zero extra dependencies:
-    .\\.venv\\Scripts\\python.exe codered_stats.py [bench|guardrails|demo|pca|summary]
+    .\\.venv\\Scripts\\python.exe codered_stats.py [bench|guardrails|tiers|demo|pca|summary]
 """
 
 import argparse
@@ -315,6 +315,33 @@ GUARDRAIL_ROWS = [
     ],
 ]
 
+TIER_ROWS = [
+    [
+        "APPROVE",
+        "p < tier_low (default t* = 0.1510 / 0.20)",
+        "Stage-1 Classical (Fast Path)",
+        "ALLOW",
+        "TIER_APPROVE",
+        "Auto-clear low-risk transaction",
+    ],
+    [
+        "REVIEW",
+        "tier_low <= p < 0.80",
+        "Stage-2 QSVM (Gray-Zone, fallback Stage-1)",
+        "STEP_UP_OR_REVIEW",
+        "TIER_REVIEW_STEP_UP",
+        "Step-up auth / analyst review",
+    ],
+    [
+        "BLOCK",
+        "p >= tier_high (default 0.80)",
+        "Stage-1 Classical (or escalated Stage-2)",
+        "DENY",
+        "TIER_BLOCK",
+        "Auto-decline high-risk fraud",
+    ],
+]
+
 DEMO_TX_ROWS = [
     ["transaction_id", "demo-tx-001 (representative POST /score schema)"],
     ["stage_used", "stage2_qsvm"],
@@ -495,6 +522,23 @@ def cmd_guardrails(_args):
     )
 
 
+def cmd_tiers(_args):
+    print(
+        render_table(
+            "3-TIER DECISION SYSTEM (APPROVE / REVIEW / BLOCK)",
+            ["Tier", "Probability Band", "Routing Path", "Action", "Reason Code", "Operational Policy"],
+            TIER_ROWS,
+            ["center", "left", "left", "center", "left", "left"],
+        )
+    )
+    print(
+        "\n  Note: Defaults align tier_low_threshold with cost-tuned t* (0.1510 in serve_api.py; "
+        "0.20 in standalone field_guardrails.py) and tier_high_threshold=0.80.\n"
+        "        Stage-2 QSVM timeouts/exceptions fall back to calibrated Stage-1 probability "
+        "and still map cleanly to a valid decision tier."
+    )
+
+
 def cmd_demo(_args):
     print(
         render_table(
@@ -564,6 +608,12 @@ def build_parser():
         help="Show runtime and API guardrails with smoke-test status.",
     )
     p_guard.set_defaults(func=cmd_guardrails)
+
+    p_tiers = sub.add_parser(
+        "tiers",
+        help="Explain the 3-tier decision system (APPROVE, REVIEW, BLOCK).",
+    )
+    p_tiers.set_defaults(func=cmd_tiers)
 
     p_demo = sub.add_parser(
         "demo",

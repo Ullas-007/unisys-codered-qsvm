@@ -59,10 +59,12 @@ from data_and_baselines import (
     prepare_stratified_splits,
 )
 from field_guardrails import (
+    DEFAULT_TIER_HIGH_THRESHOLD,
     VALID_STAGE1_MODELS,
     CircuitBreaker,
     SoftVotingEnsemble,
     build_stage2_qsvm_scorer,
+    classify_decision_tier,
     compute_two_stage_oof_probabilities,
     fit_calibrated_classical_stage1,
     score_with_fallback,
@@ -143,6 +145,8 @@ DECLARED_REQUEST_KEYS: frozenset[str] = frozenset(
         "threshold",
         "low_band",
         "high_band",
+        "tier_low_threshold",
+        "tier_high_threshold",
         "timeout_s",
         "stage1_model",
         "transaction_id",
@@ -768,6 +772,16 @@ class ScoreRequest(BaseModel):
         default=None,
         description="Optional Stage-1 pre-filter override: 'logreg', 'xgboost', or 'soft_voting'.",
     )
+    tier_low_threshold: float | None = Field(
+        default=None,
+        allow_inf_nan=False,
+        description="Optional lower threshold for 3-tier decisioning (p < low -> APPROVE).",
+    )
+    tier_high_threshold: float | None = Field(
+        default=None,
+        allow_inf_nan=False,
+        description="Optional upper threshold for 3-tier decisioning (p >= high -> BLOCK).",
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -849,6 +863,8 @@ class SingleScoreResponse(BaseModel):
 
     prediction: int
     fraud_prob: float
+    decision_tier: str
+    recommended_action: str
     stage_used: str
     fallback_used: bool
     latency_ms: float
@@ -1842,12 +1858,28 @@ def create_app(
         threshold = float(bundle.tuned_threshold if req.threshold is None else req.threshold)
         low_band = float(bundle.low_band if req.low_band is None else req.low_band)
         high_band = float(bundle.high_band if req.high_band is None else req.high_band)
+        tier_low = float(
+            threshold if req.tier_low_threshold is None else req.tier_low_threshold
+        )
+        tier_high = float(
+            DEFAULT_TIER_HIGH_THRESHOLD
+            if req.tier_high_threshold is None
+            else req.tier_high_threshold
+        )
         timeout_s = float(bundle.timeout_s if req.timeout_s is None else req.timeout_s)
 
         if not (0.0 <= low_band < high_band <= 1.0):
             raise HTTPException(
                 status_code=422,
                 detail=f"Expected 0.0 <= low_band < high_band <= 1.0; got [{low_band}, {high_band}].",
+            )
+        if not (0.0 <= tier_low < tier_high <= 1.0):
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Expected 0.0 <= tier_low_threshold < tier_high_threshold <= 1.0; "
+                    f"got [{tier_low}, {tier_high}]."
+                ),
             )
         if timeout_s <= 0.0:
             raise HTTPException(status_code=422, detail="timeout_s must be positive.")
@@ -1888,6 +1920,8 @@ def create_app(
             threshold=threshold,
             shadow_mode=effective_shadow,
             circuit_breaker=bundle.circuit_breaker,
+            tier_low_threshold=tier_low,
+            tier_high_threshold=tier_high,
         )
 
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -1907,6 +1941,13 @@ def create_app(
             raw_margin = float(fallback_res.qsvm_decision_margins[i])
             margin_opt = round(raw_margin, 6) if np.isfinite(raw_margin) else None
             pred = int(prob >= threshold)
+            if i < len(fallback_res.decision_tiers):
+                decision_tier = fallback_res.decision_tiers[i]
+                recommended_action = fallback_res.recommended_actions[i]
+            else:
+                decision_tier, recommended_action, _ = classify_decision_tier(
+                    prob, tier_low_threshold=tier_low, tier_high_threshold=tier_high
+                )
 
             if not escalated:
                 stage_used = "stage1_classical"
@@ -1920,6 +1961,8 @@ def create_app(
             item = SingleScoreResponse(
                 prediction=pred,
                 fraud_prob=round(prob, 6),
+                decision_tier=decision_tier,
+                recommended_action=recommended_action,
                 stage_used=stage_used,
                 fallback_used=fb_used,
                 latency_ms=round(lat_ms, 4),
@@ -1938,6 +1981,8 @@ def create_app(
                         "batch_index": i,
                         "prediction": item.prediction,
                         "fraud_prob": item.fraud_prob,
+                        "decision_tier": item.decision_tier,
+                        "recommended_action": item.recommended_action,
                         "classical_prob": round(cls_prob, 6),
                         "qsvm_decision_margin": margin_opt,
                         "threshold": round(threshold, 6),
@@ -2049,6 +2094,8 @@ def run_api_smoke_test() -> None:
     required_keys = {
         "prediction",
         "fraud_prob",
+        "decision_tier",
+        "recommended_action",
         "stage_used",
         "fallback_used",
         "latency_ms",
@@ -2078,6 +2125,8 @@ def run_api_smoke_test() -> None:
         assert set(body_single.keys()) == required_keys
         assert body_single["stage_used"] == "stage1_classical"
         assert body_single["fallback_used"] is False
+        assert body_single["decision_tier"] in {"APPROVE", "REVIEW", "BLOCK"}
+        assert body_single["recommended_action"] in {"ALLOW", "STEP_UP_OR_REVIEW", "DENY"}
 
         # 2. Single gray-zone transaction + batch with shadow_mode=True
         sample_indices = [int(fast_indices[0])]
@@ -2173,6 +2222,8 @@ def run_api_smoke_test() -> None:
     last_record = json.loads(lines[-1])
     assert last_record["shadow_mode"] is True
     assert "fraud_prob" in last_record and "stage_used" in last_record
+    assert last_record["decision_tier"] in {"APPROVE", "REVIEW", "BLOCK"}
+    assert last_record["recommended_action"] in {"ALLOW", "STEP_UP_OR_REVIEW", "DENY"}
 
 
 def main() -> None:

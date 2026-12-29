@@ -54,6 +54,53 @@ logger = logging.getLogger("field_guardrails")
 
 VALID_STAGE1_MODELS = ("logreg", "xgboost", "soft_voting")
 
+DEFAULT_TIER_LOW_THRESHOLD = 0.20
+DEFAULT_TIER_HIGH_THRESHOLD = 0.80
+TIER_APPROVE = "APPROVE"
+TIER_REVIEW = "REVIEW"
+TIER_BLOCK = "BLOCK"
+TIER_ACTION_MAP: dict[str, str] = {
+    TIER_APPROVE: "ALLOW",
+    TIER_REVIEW: "STEP_UP_OR_REVIEW",
+    TIER_BLOCK: "DENY",
+}
+TIER_REASON_CODE_MAP: dict[str, str] = {
+    TIER_APPROVE: "TIER_APPROVE",
+    TIER_REVIEW: "TIER_REVIEW_STEP_UP",
+    TIER_BLOCK: "TIER_BLOCK",
+}
+
+
+def classify_decision_tier(
+    prob: float,
+    tier_low_threshold: float = DEFAULT_TIER_LOW_THRESHOLD,
+    tier_high_threshold: float = DEFAULT_TIER_HIGH_THRESHOLD,
+) -> tuple[str, str, str]:
+    """Map a fraud probability into ``(decision_tier, recommended_action, reason_code)``.
+
+    Mapping:
+      - ``p < tier_low_threshold``  -> ``("APPROVE", "ALLOW", "TIER_APPROVE")``
+      - ``tier_low <= p < tier_high`` -> ``("REVIEW", "STEP_UP_OR_REVIEW", "TIER_REVIEW_STEP_UP")``
+      - ``p >= tier_high_threshold`` -> ``("BLOCK", "DENY", "TIER_BLOCK")``
+    """
+    if not (0.0 <= tier_low_threshold < tier_high_threshold <= 1.0):
+        raise ValueError(
+            f"Expected 0.0 <= tier_low_threshold < tier_high_threshold <= 1.0; "
+            f"got [{tier_low_threshold}, {tier_high_threshold}]."
+        )
+    p_val = float(prob)
+    if not np.isfinite(p_val):
+        raise ValueError(f"Probability must be finite; got {prob!r}.")
+    p_clipped = float(np.clip(p_val, 0.0, 1.0))
+
+    if p_clipped < tier_low_threshold:
+        tier = TIER_APPROVE
+    elif p_clipped < tier_high_threshold:
+        tier = TIER_REVIEW
+    else:
+        tier = TIER_BLOCK
+    return tier, TIER_ACTION_MAP[tier], TIER_REASON_CODE_MAP[tier]
+
 
 class CircuitBreaker:
     """Thread-safe Half-Open Circuit Breaker guarding Stage-2 QSVM inference.
@@ -207,6 +254,10 @@ class FallbackScoreResult:
     )
     circuit_states: list[str] = field(default_factory=list)
     circuit_state: str = CircuitBreaker.CLOSED
+    decision_tiers: list[str] = field(default_factory=list)
+    recommended_actions: list[str] = field(default_factory=list)
+    tier_low_threshold: float = DEFAULT_TIER_LOW_THRESHOLD
+    tier_high_threshold: float = DEFAULT_TIER_HIGH_THRESHOLD
 
 
 @dataclass(frozen=True)
@@ -531,6 +582,8 @@ def score_with_fallback(
     circuit_breaker: CircuitBreaker | None = None,
     failure_threshold: int = 3,
     cooldown_s: float = 30.0,
+    tier_low_threshold: float | None = None,
+    tier_high_threshold: float | None = None,
 ) -> FallbackScoreResult:
     """Wrap Stage-2 QSVM inference with a gray-zone band, timeout guard, and fallback.
 
@@ -544,6 +597,17 @@ def score_with_fallback(
     if not (0.0 <= low_band < high_band <= 1.0):
         raise ValueError(
             f"Expected 0.0 <= low_band < high_band <= 1.0; got [{low_band}, {high_band}]."
+        )
+    resolved_tier_low = (
+        float(low_band) if tier_low_threshold is None else float(tier_low_threshold)
+    )
+    resolved_tier_high = (
+        float(high_band) if tier_high_threshold is None else float(tier_high_threshold)
+    )
+    if not (0.0 <= resolved_tier_low < resolved_tier_high <= 1.0):
+        raise ValueError(
+            f"Expected 0.0 <= tier_low_threshold < tier_high_threshold <= 1.0; "
+            f"got [{resolved_tier_low}, {resolved_tier_high}]."
         )
     if timeout_s <= 0.0:
         raise ValueError(f"timeout_s must be positive; got {timeout_s}.")
@@ -574,6 +638,8 @@ def score_with_fallback(
     per_sample_reasons: list[list[str]] = []
     fallback_reasons: list[str] = []
     circuit_states: list[str] = []
+    decision_tiers: list[str] = []
+    recommended_actions: list[str] = []
 
     cb = circuit_breaker or CircuitBreaker(
         failure_threshold=failure_threshold,
@@ -697,6 +763,14 @@ def score_with_fallback(
             if fast_circuit_short_circuit:
                 insert_pos = 2 if len(codes) >= 2 else len(codes)
                 codes.insert(insert_pos, "CIRCUIT_BREAKER_OPEN_FAST_FALLBACK")
+            tier, action, tier_code = classify_decision_tier(
+                float(y_prob[idx]),
+                tier_low_threshold=resolved_tier_low,
+                tier_high_threshold=resolved_tier_high,
+            )
+            decision_tiers.append(tier)
+            recommended_actions.append(action)
+            codes.append(tier_code)
             per_sample_reasons.append(codes)
             latencies_ms[idx] = (time.perf_counter() - t_start) * 1000.0
     finally:
@@ -725,6 +799,10 @@ def score_with_fallback(
         qsvm_decision_margins=qsvm_decision_margins,
         circuit_states=circuit_states,
         circuit_state=cb.state,
+        decision_tiers=decision_tiers,
+        recommended_actions=recommended_actions,
+        tier_low_threshold=resolved_tier_low,
+        tier_high_threshold=resolved_tier_high,
     )
 
 
@@ -991,6 +1069,30 @@ def run_guardrail_self_checks() -> None:
     assert any("qsvm_decision_margin=" in c for c in res_exc.reason_codes[1])
     assert not any("qsvm_decision_margin=" in c for c in res_exc.reason_codes[2])
 
+    # 3-tier boundary checks (APPROVE, REVIEW, BLOCK)
+    boundary_cases = [
+        (0.0, TIER_APPROVE, "ALLOW", "TIER_APPROVE"),
+        (0.1999, TIER_APPROVE, "ALLOW", "TIER_APPROVE"),
+        (0.20, TIER_REVIEW, "STEP_UP_OR_REVIEW", "TIER_REVIEW_STEP_UP"),
+        (0.50, TIER_REVIEW, "STEP_UP_OR_REVIEW", "TIER_REVIEW_STEP_UP"),
+        (0.7999, TIER_REVIEW, "STEP_UP_OR_REVIEW", "TIER_REVIEW_STEP_UP"),
+        (0.80, TIER_BLOCK, "DENY", "TIER_BLOCK"),
+        (1.0, TIER_BLOCK, "DENY", "TIER_BLOCK"),
+    ]
+    for p_val, exp_tier, exp_action, exp_code in boundary_cases:
+        got_tier, got_action, got_code = classify_decision_tier(p_val, 0.20, 0.80)
+        assert (got_tier, got_action, got_code) == (exp_tier, exp_action, exp_code), (
+            f"Boundary p={p_val} expected {(exp_tier, exp_action, exp_code)}, "
+            f"got {(got_tier, got_action, got_code)}"
+        )
+
+    assert res_exc.decision_tiers == [TIER_APPROVE, TIER_REVIEW, TIER_REVIEW, TIER_BLOCK]
+    assert res_exc.recommended_actions == ["ALLOW", "STEP_UP_OR_REVIEW", "STEP_UP_OR_REVIEW", "DENY"]
+    assert "TIER_APPROVE" in res_exc.reason_codes[0]
+    assert "TIER_REVIEW_STEP_UP" in res_exc.reason_codes[1]
+    assert "TIER_REVIEW_STEP_UP" in res_exc.reason_codes[2]  # exception fallback maps cleanly
+    assert "TIER_BLOCK" in res_exc.reason_codes[3]
+
     # Timeout fallback check (strict deadline without blocking caller)
     def _slow_qsvm(_x: np.ndarray) -> float:
         time.sleep(0.25)
@@ -1009,6 +1111,9 @@ def run_guardrail_self_checks() -> None:
     assert res_to.escalated_count == 1
     assert res_to.fallback_count == 1
     assert np.isclose(res_to.y_prob[1], 0.45)
+    assert res_to.decision_tiers == [TIER_APPROVE, TIER_REVIEW]
+    assert res_to.recommended_actions == ["ALLOW", "STEP_UP_OR_REVIEW"]
+    assert "TIER_REVIEW_STEP_UP" in res_to.reason_codes[1]
     assert wall < 0.20, f"Timeout guard blocked too long ({wall:.3f}s)"
 
 
@@ -1037,7 +1142,10 @@ def main() -> None:
 
     run_guardrail_self_checks()
     if args.smoke_test:
-        print("Field guardrail self-checks : PASSED (cost tuning, gray-zone, timeout, exception fallback)")
+        print(
+            "Field guardrail self-checks : PASSED "
+            "(cost tuning, gray-zone, 3-tier APPROVE/REVIEW/BLOCK, timeout, exception fallback)"
+        )
         return
 
     X, y, _ = load_fraud_dataset(data_path=DEFAULT_DATA_PATH, random_state=RANDOM_STATE)
