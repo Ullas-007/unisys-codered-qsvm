@@ -143,7 +143,7 @@ export default function Benchmarks({ experiment, onExperimentComplete, onReset }
             Precision-Recall Curve (`pr_comparison.png`)
           </p>
           <img
-            src="/pr_comparison.png"
+            src={`${import.meta.env.BASE_URL}pr_comparison.png`}
             alt="Precision-Recall curve comparison"
             className="w-full rounded-lg border border-white/15 bg-white object-contain"
           />
@@ -153,7 +153,7 @@ export default function Benchmarks({ experiment, onExperimentComplete, onReset }
             4-Qubit ZZ Kernel Circuit (`qsvm_circuit.png`)
           </p>
           <img
-            src="/qsvm_circuit.png"
+            src={`${import.meta.env.BASE_URL}qsvm_circuit.png`}
             alt="4-qubit ZZ quantum kernel circuit"
             className="w-full rounded-lg border border-white/15 bg-white object-contain"
           />

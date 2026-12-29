@@ -1,0 +1,17 @@
+.git
+.venv
+venv
+__pycache__
+*.pyc
+.pytest_cache
+frontend/node_modules
+frontend/dist
+web
+quantumshield/web/node_modules
+data/creditcard.csv
+creditcard.csv
+*.zip
+*.log
+shadow_audit.jsonl
+drift_alerts.jsonl
+artifacts

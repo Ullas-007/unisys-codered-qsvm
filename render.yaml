@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: piquard
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: STAGE1_MODEL
+        value: soft_voting
+      - key: CORS_ORIGINS
+        value: "*"

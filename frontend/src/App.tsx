@@ -43,6 +43,14 @@ const DEFAULT_EXPERIMENT: ExperimentState = {
     fn_cost: 10.0,
     fp_cost: 1.0,
   },
+  tierSummary: {
+    tier_low: 0.073,
+    tier_high: 0.8,
+    approve_count: 138,
+    review_count: 4,
+    block_count: 8,
+    total_count: 150,
+  },
   reductionDetail: {
     active_mode: 'pca',
     pca: 'PCA(4) var=52.22%',

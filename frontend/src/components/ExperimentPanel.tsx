@@ -36,10 +36,20 @@ export interface ReductionDetail {
   mutual_info: string
 }
 
+export interface TierSummary {
+  tier_low: number
+  tier_high: number
+  approve_count: number
+  review_count: number
+  block_count: number
+  total_count: number
+}
+
 export interface ExperimentState {
   isCustomRun: boolean
   datasetSummary: DatasetSummary
   guardrail: GuardrailSummary
+  tierSummary: TierSummary
   reductionDetail: ReductionDetail
   results: ModelResult[]
   hqnnResults: ModelResult[]
@@ -184,6 +194,7 @@ export default function ExperimentPanel({ experiment, onExperimentComplete, onRe
         isCustomRun: true,
         datasetSummary: data.dataset_summary,
         guardrail: data.guardrail,
+        tierSummary: data.tier_summary ?? experiment.tierSummary,
         reductionDetail: data.reduction_detail,
         results: data.results,
         hqnnResults: data.hqnn_results ?? experiment.hqnnResults,

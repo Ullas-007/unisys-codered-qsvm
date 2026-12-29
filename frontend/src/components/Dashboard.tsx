@@ -407,7 +407,14 @@ interface Props {
 }
 
 export default function Dashboard({ experiment, onExperimentComplete, onReset }: Props) {
-  const { datasetSummary: ds, guardrail: g, reductionDetail: red, results, hqnnResults } = experiment
+  const {
+    datasetSummary: ds,
+    guardrail: g,
+    tierSummary: ts,
+    reductionDetail: red,
+    results,
+    hqnnResults,
+  } = experiment
   const best = pickBestModel(results)
   const bestHqnn = pickBestModel(hqnnResults)
   const mainModel =
@@ -469,6 +476,7 @@ export default function Dashboard({ experiment, onExperimentComplete, onReset }:
     { label: `Gray-Zone [${g.low_band.toFixed(2)}, ${g.high_band.toFixed(2)}] · ${escPct}`, className: 'bg-[#7b5cff]/25 text-[#c4b5fd]' },
     { label: 'Stage 2 · 4-Qubit ZZ QSVM', className: 'bg-[#7b5cff]/25 text-[#c4b5fd]' },
     { label: `Cost-Tuned t* = ${mainModel.threshold.toFixed(4)}`, className: 'bg-emerald-500/15 text-[#6dffc0]' },
+    { label: '3-Tier · APPROVE / REVIEW / BLOCK', className: 'bg-[#ffb86b]/20 text-[#ffd36b]' },
   ]
 
   const tableSubtitle = `${ds.train_samples} train (${ds.train_fraud} fraud) · ${ds.test_samples} test (${ds.test_fraud} fraud) · ${Math.round((1 - ds.test_ratio) * 100)}/${Math.round(ds.test_ratio * 100)} split`
@@ -497,12 +505,12 @@ export default function Dashboard({ experiment, onExperimentComplete, onReset }:
       {/* Minimalist Pipeline Strip */}
       <section
         aria-label="Pipeline flow"
-        className="fs-surface flex flex-wrap items-center gap-2.5 rounded-[10px] px-4 py-3"
+        className="fs-surface flex flex-nowrap items-center justify-between gap-1.5 overflow-x-auto rounded-[10px] px-3.5 py-3"
       >
         {pipelineSteps.map((step, i) => (
-          <div key={step.label} className="flex items-center gap-2.5">
-            {i > 0 && <span className="text-xs text-[#cfc6f5]">→</span>}
-            <span className={`rounded-full px-3 py-1 text-xs font-medium ${step.className}`}>
+          <div key={step.label} className="flex shrink-0 items-center gap-1.5">
+            {i > 0 && <span className="text-[11px] text-[#cfc6f5]">→</span>}
+            <span className={`whitespace-nowrap rounded-full px-2.5 py-1 text-[11.5px] font-medium ${step.className}`}>
               {step.label}
             </span>
           </div>
@@ -633,21 +641,90 @@ export default function Dashboard({ experiment, onExperimentComplete, onReset }:
           {red.active_mode === 'pca' ? red.pca : red.mutual_info}
         </p>
 
-        <div className="fs-surface rounded-xl px-6 py-5">
-          <h3 className="text-[13px] font-semibold text-white">Two-Stage Ensemble &amp; Routing</h3>
-          <dl className="mt-3.5 space-y-2.5 text-xs">
-            {[
-              ['Stage 1 · Base Models', 'Calibrated Logistic Regression · Calibrated XGBoost'],
-              ['Stage 1 · Soft Voting', '0.25 · LR + 0.75 · XGBoost probability blend'],
-              ['Stage 2 · Quantum Routing', `Gray-Zone [${g.low_band.toFixed(2)}, ${g.high_band.toFixed(2)}] → 4-Qubit ZZ QSVM`],
-              ['Decision & Split', `t* = ${g.tuned_threshold.toFixed(4)} · ${ds.train_pool.toLocaleString()} train / ${ds.test_pool.toLocaleString()} test`],
-            ].map(([k, v]) => (
-              <div key={k} className="flex items-center justify-between gap-4">
-                <dt className="text-[#cfc6f5]">{k}</dt>
-                <dd className="text-right font-medium text-white">{v}</dd>
-              </div>
-            ))}
-          </dl>
+        <div className="grid gap-4 lg:grid-cols-2">
+          <div className="fs-surface rounded-xl px-6 py-5">
+            <h3 className="text-[13px] font-semibold text-white">Two-Stage Ensemble &amp; Routing</h3>
+            <dl className="mt-3.5 space-y-2.5 text-xs">
+              {[
+                ['Stage 1 · Base Models', 'Calibrated Logistic Regression · Calibrated XGBoost'],
+                ['Stage 1 · Soft Voting', '0.25 · LR + 0.75 · XGBoost probability blend'],
+                ['Stage 2 · Quantum Routing', `Gray-Zone [${g.low_band.toFixed(2)}, ${g.high_band.toFixed(2)}] → 4-Qubit ZZ QSVM`],
+                [
+                  '3-Tier Thresholds & Split',
+                  `[${ts.tier_low.toFixed(4)}, ${ts.tier_high.toFixed(2)}] · ${ds.train_pool.toLocaleString()} train / ${ds.test_pool.toLocaleString()} test`,
+                ],
+              ].map(([k, v]) => (
+                <div key={k} className="flex items-center justify-between gap-4">
+                  <dt className="text-[#cfc6f5]">{k}</dt>
+                  <dd className="text-right font-medium text-white">{v}</dd>
+                </div>
+              ))}
+            </dl>
+          </div>
+
+          <div className="fs-surface rounded-xl px-6 py-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-[13px] font-semibold text-white">
+                3-Tier Decision System
+              </h3>
+              <span className="rounded-full border border-white/15 bg-white/8 px-2.5 py-0.5 text-[10px] font-medium text-[#cfc6f5]">
+                tier_low = {ts.tier_low.toFixed(4)} · tier_high = {ts.tier_high.toFixed(2)}
+              </span>
+            </div>
+            <div className="mt-3.5 space-y-2.5 text-xs">
+              {[
+                {
+                  tier: 'APPROVE',
+                  band: `p < ${ts.tier_low.toFixed(4)}`,
+                  action: 'ALLOW',
+                  code: 'TIER_APPROVE',
+                  count: ts.approve_count,
+                  badgeCls: 'border-emerald-400/35 bg-emerald-500/15 text-[#6dffc0]',
+                },
+                {
+                  tier: 'REVIEW',
+                  band: `${ts.tier_low.toFixed(4)} ≤ p < ${ts.tier_high.toFixed(2)}`,
+                  action: 'STEP_UP_OR_REVIEW',
+                  code: 'TIER_REVIEW_STEP_UP',
+                  count: ts.review_count,
+                  badgeCls: 'border-[#ffb86b]/40 bg-[#ffb86b]/20 text-[#ffd36b]',
+                },
+                {
+                  tier: 'BLOCK',
+                  band: `p ≥ ${ts.tier_high.toFixed(2)}`,
+                  action: 'DENY',
+                  code: 'TIER_BLOCK',
+                  count: ts.block_count,
+                  badgeCls: 'border-[#ff8095]/40 bg-[#e0143c]/20 text-[#ff8095]',
+                },
+              ].map((row) => {
+                const pct = ((100 * row.count) / Math.max(1, ts.total_count)).toFixed(1)
+                return (
+                  <div
+                    key={row.tier}
+                    className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-white/[0.08] bg-white/[0.03] px-3 py-2"
+                  >
+                    <div className="flex items-center gap-2.5">
+                      <span
+                        className={`rounded-full border px-2 py-0.5 text-[10px] font-bold tracking-[0.04em] ${row.badgeCls}`}
+                      >
+                        {row.tier}
+                      </span>
+                      <span className="font-mono text-[11px] text-[#e4dcff]">{row.band}</span>
+                    </div>
+                    <div className="flex items-center gap-3 text-right">
+                      <span className="font-mono text-[11px] text-[#cfc6f5]">
+                        {row.action} · {row.code}
+                      </span>
+                      <span className="font-semibold text-white">
+                        {row.count} <span className="font-normal text-[#9aa8c7]">({pct}%)</span>
+                      </span>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          </div>
         </div>
       </section>
     </div>

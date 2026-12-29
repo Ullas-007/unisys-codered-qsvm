@@ -33,7 +33,9 @@ from typing import Any, Callable, Literal
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
 import joblib
 import numpy as np
 import pandas as pd
@@ -1590,7 +1592,14 @@ def _run_custom_experiment(
     )
     vote_t = tune_threshold_for_cost(y_train_arr, vote_oof, fn_cost=fn_cost, fp_cost=fp_cost)
     vote_ts = score_with_fallback(
-        X_test_sub, vote_clf, stage2_scorer, low_band=low_band, high_band=high_band, timeout_s=timeout_s
+        X_test_sub,
+        vote_clf,
+        stage2_scorer,
+        low_band=low_band,
+        high_band=high_band,
+        timeout_s=timeout_s,
+        tier_low_threshold=min(float(vote_t), float(DEFAULT_TIER_HIGH_THRESHOLD) - 1e-4),
+        tier_high_threshold=DEFAULT_TIER_HIGH_THRESHOLD,
     )
     vote_ts_runtime = (time.perf_counter() - t0) + qsvm_fit_s
     results.append(
@@ -1634,6 +1643,9 @@ def _run_custom_experiment(
     total_rows = int(len(y))
     total_fraud = int(y.sum())
     escalated_count = int(round(vote_ts.escalation_rate * len(y_test_arr)))
+    approve_count = int(sum(1 for t in vote_ts.decision_tiers if t == "APPROVE"))
+    review_count = int(sum(1 for t in vote_ts.decision_tiers if t == "REVIEW"))
+    block_count = int(sum(1 for t in vote_ts.decision_tiers if t == "BLOCK"))
 
     return {
         "dataset_summary": {
@@ -1661,6 +1673,14 @@ def _run_custom_experiment(
             "high_band": high_band,
             "fn_cost": fn_cost,
             "fp_cost": fp_cost,
+        },
+        "tier_summary": {
+            "tier_low": round(float(vote_ts.tier_low_threshold), 4),
+            "tier_high": round(float(vote_ts.tier_high_threshold), 4),
+            "approve_count": approve_count,
+            "review_count": review_count,
+            "block_count": block_count,
+            "total_count": int(len(y_test_arr)),
         },
         "reduction_detail": {
             "active_mode": reduction,
@@ -1707,9 +1727,22 @@ def create_app(
                 auditor.close()
 
     app_instance = FastAPI(
-        title="Unisys Challenge 07 — Two-Stage Quantum-Classical Fraud Scoring API",
+        title="PiQuard — Two-Stage Quantum-Classical Fraud Scoring API",
         version="1.1.0",
         lifespan=lifespan,
+    )
+    cors_origins_env = os.environ.get("CORS_ORIGINS", "*").strip()
+    cors_origins = (
+        ["*"]
+        if cors_origins_env == "*"
+        else [o.strip() for o in cors_origins_env.split(",") if o.strip()]
+    )
+    app_instance.add_middleware(
+        CORSMiddleware,
+        allow_origins=cors_origins,
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
     )
     app_instance.state.artifact_path = resolved_artifact
     app_instance.state.shadow_audit_path = resolved_audit
@@ -1777,6 +1810,7 @@ def create_app(
         )
 
     @app_instance.get("/health")
+    @app_instance.get("/api/health", include_in_schema=False)
     def health() -> dict[str, Any]:
         bundle, _, idem_store = _get_runtime_components()
         return {
@@ -1798,6 +1832,11 @@ def create_app(
     @app_instance.post(
         "/score",
         response_model=SingleScoreResponse | BatchScoreResponse,
+    )
+    @app_instance.post(
+        "/api/score",
+        response_model=SingleScoreResponse | BatchScoreResponse,
+        include_in_schema=False,
     )
     def score_endpoint(
         payload: ScoreRequest | list[Any] = Body(
@@ -2015,6 +2054,7 @@ def create_app(
         return batch_resp
 
     @app_instance.post("/experiment")
+    @app_instance.post("/api/experiment", include_in_schema=False)
     def experiment_endpoint(req: ExperimentRequest) -> dict[str, Any]:
         if req.dataset_source == "synthetic":
             df = generate_synthetic_fraud_dataset(random_state=RANDOM_STATE)
@@ -2037,6 +2077,7 @@ def create_app(
         )
 
     @app_instance.post("/experiment/upload")
+    @app_instance.post("/api/experiment/upload", include_in_schema=False)
     async def experiment_upload_endpoint(
         request: Request,
         filename: str = Query(default="uploaded.csv"),
@@ -2064,6 +2105,54 @@ def create_app(
             test_samples=test_samples,
             reduction=reduction,
         )
+
+    # Mount built React dashboard at /dashboard/ when frontend/dist exists.
+    frontend_dist = WORKSPACE_DIR / "frontend" / "dist"
+    if frontend_dist.is_dir():
+        @app_instance.get("/dashboard", include_in_schema=False)
+        def redirect_dashboard() -> RedirectResponse:
+            return RedirectResponse(url="/dashboard/")
+
+        app_instance.mount(
+            "/dashboard",
+            StaticFiles(directory=str(frontend_dist), html=True),
+            name="dashboard",
+        )
+
+    # Serve PiQuard 3D tour & simulator static pages at root.
+    tour_files: dict[str, str] = {
+        "index.html": "text/html",
+        "approach.html": "text/html",
+        "why.html": "text/html",
+        "team.html": "text/html",
+        "simulator.html": "text/html",
+        "favicon.svg": "image/svg+xml",
+        "style.css": "text/css",
+        "pages.css": "text/css",
+        "app.js": "application/javascript",
+        "nav.js": "application/javascript",
+        "stars.js": "application/javascript",
+        "approach.js": "application/javascript",
+        "team.js": "application/javascript",
+    }
+
+    @app_instance.get("/", include_in_schema=False)
+    def serve_tour_index() -> FileResponse:
+        index_file = WORKSPACE_DIR / "index.html"
+        if not index_file.is_file():
+            raise HTTPException(status_code=404, detail="index.html not found")
+        return FileResponse(index_file, media_type="text/html")
+
+    def _register_tour_asset(asset_name: str, media_type: str) -> None:
+        @app_instance.get(f"/{asset_name}", include_in_schema=False)
+        def _serve_asset() -> FileResponse:
+            fp = WORKSPACE_DIR / asset_name
+            if not fp.is_file():
+                raise HTTPException(status_code=404, detail=f"{asset_name} not found")
+            return FileResponse(fp, media_type=media_type)
+
+    for _fname, _mtype in tour_files.items():
+        _register_tour_asset(_fname, _mtype)
 
     return app_instance
 
@@ -2233,8 +2322,8 @@ def main() -> None:
     parser.add_argument("--stage1-model", choices=list(VALID_STAGE1_MODELS), default="logreg")
     parser.add_argument("--w-lr", type=float, default=0.5)
     parser.add_argument("--w-xgb", type=float, default=0.5)
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--host", default=os.environ.get("HOST", "127.0.0.1"))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8000")))
     args = parser.parse_args()
 
     if args.train_artifacts:
