@@ -182,13 +182,30 @@ export default function ExperimentPanel({ experiment, onExperimentComplete, onRe
         })
       }
       if (!res.ok) {
-        const err = await res.json().catch(() => ({ detail: res.statusText }))
+        const err = await res.json().catch(() => null)
+        if (res.status === 404) {
+          throw new Error(
+            'Live runs require the Python backend API (/api/experiment), which is not hosted on static deployments like Netlify. Run serve_api.py locally to execute custom splits.'
+          )
+        }
         if (res.status === 503 || (err && err.status === 'offline')) {
           throw new Error(
             'Backend API is offline. Start it with: .\\.venv\\Scripts\\python.exe serve_api.py --host 127.0.0.1 --port 8000'
           )
         }
-        throw new Error(typeof err.detail === 'string' ? err.detail : JSON.stringify(err))
+        const detail =
+          err && typeof err.detail === 'string'
+            ? err.detail
+            : err
+              ? JSON.stringify(err)
+              : res.statusText || `Request failed with HTTP ${res.status}`
+        throw new Error(detail)
+      }
+      const contentType = res.headers.get('content-type') ?? ''
+      if (!contentType.includes('application/json')) {
+        throw new Error(
+          'Live runs require the Python backend API (/api/experiment), which is not reachable from this deployment. Run serve_api.py locally to execute custom splits.'
+        )
       }
       const data = await res.json()
       onExperimentComplete({
