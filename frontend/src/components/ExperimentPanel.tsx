@@ -66,6 +66,7 @@ const SPLIT_PRESETS = [
   { label: '350 / 150', train: 350, test: 150 },
   { label: '600 / 250', train: 600, test: 250 },
   { label: '1000 / 500', train: 1000, test: 500 },
+  { label: '3000 / 750', train: 3000, test: 750 },
 ]
 
 function formatFileSize(bytes: number): string {
@@ -108,8 +109,8 @@ function clampInt(raw: string, min: number, max: number, fallback: number): numb
 export default function ExperimentPanel({ experiment, onExperimentComplete, onReset }: Props) {
   const [open, setOpen] = useState(true)
   const [source, setSource] = useState<'default' | 'custom'>('default')
-  const [trainSamplesInput, setTrainSamplesInput] = useState('350')
-  const [testSamplesInput, setTestSamplesInput] = useState('150')
+  const [trainSamplesInput, setTrainSamplesInput] = useState('3000')
+  const [testSamplesInput, setTestSamplesInput] = useState('750')
 
   const [csvFile, setCsvFile] = useState<File | null>(null)
   const [csvFilename, setCsvFilename] = useState<string>('')
@@ -146,8 +147,8 @@ export default function ExperimentPanel({ experiment, onExperimentComplete, onRe
     setRunning(true)
     try {
       const testRatio = 0.2
-      const trainSamples = clampInt(trainSamplesInput, 20, 3000, 350)
-      const testSamples = clampInt(testSamplesInput, 10, 5000, 150)
+      const trainSamples = clampInt(trainSamplesInput, 20, 3000, 3000)
+      const testSamples = clampInt(testSamplesInput, 10, 5000, 750)
       setTrainSamplesInput(String(trainSamples))
       setTestSamplesInput(String(testSamples))
       let res: Response
@@ -368,7 +369,7 @@ export default function ExperimentPanel({ experiment, onExperimentComplete, onRe
                 value={trainSamplesInput}
                 onChange={(e) => setTrainSamplesInput(e.target.value)}
                 onBlur={() =>
-                  setTrainSamplesInput(String(clampInt(trainSamplesInput, 20, 3000, 350)))
+                  setTrainSamplesInput(String(clampInt(trainSamplesInput, 20, 3000, 3000)))
                 }
                 className="w-full rounded-lg border border-white/25 bg-[#08041f]/80 px-3 py-1.5 text-xs text-white focus:border-[#ffb86b] focus:outline-none"
               />
@@ -384,7 +385,7 @@ export default function ExperimentPanel({ experiment, onExperimentComplete, onRe
                 value={testSamplesInput}
                 onChange={(e) => setTestSamplesInput(e.target.value)}
                 onBlur={() =>
-                  setTestSamplesInput(String(clampInt(testSamplesInput, 10, 5000, 150)))
+                  setTestSamplesInput(String(clampInt(testSamplesInput, 10, 5000, 750)))
                 }
                 className="w-full rounded-lg border border-white/25 bg-[#08041f]/80 px-3 py-1.5 text-xs text-white focus:border-[#ffb86b] focus:outline-none"
               />
