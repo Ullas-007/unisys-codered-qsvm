@@ -1,0 +1,16 @@
+[build]
+  command = "npm --prefix frontend ci && node scripts/build_netlify.mjs"
+  publish = "_site"
+
+[build.environment]
+  NODE_VERSION = "22"
+
+[[redirects]]
+  from = "/dashboard"
+  to = "/dashboard/"
+  status = 301
+
+[[redirects]]
+  from = "/dashboard/*"
+  to = "/dashboard/index.html"
+  status = 200

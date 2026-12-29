@@ -12,6 +12,7 @@ __pycache__/
 # Node / frontend dependencies & builds
 node_modules/
 dist/
+_site/
 
 # Raw datasets
 data/creditcard.csv
