@@ -146,7 +146,7 @@ export default function ExperimentPanel({ experiment, onExperimentComplete, onRe
     setRunning(true)
     try {
       const testRatio = 0.2
-      const trainSamples = clampInt(trainSamplesInput, 20, 2000, 350)
+      const trainSamples = clampInt(trainSamplesInput, 20, 3000, 350)
       const testSamples = clampInt(testSamplesInput, 10, 5000, 150)
       setTrainSamplesInput(String(trainSamples))
       setTestSamplesInput(String(testSamples))
@@ -359,16 +359,16 @@ export default function ExperimentPanel({ experiment, onExperimentComplete, onRe
             </div>
 
             <label className="block space-y-1">
-              <span className="text-xs text-[#cfc6f5]">Train Samples (20–2,000)</span>
+              <span className="text-xs text-[#cfc6f5]">Train Samples (20–3,000)</span>
               <input
                 type="number"
                 min={20}
-                max={2000}
+                max={3000}
                 step={10}
                 value={trainSamplesInput}
                 onChange={(e) => setTrainSamplesInput(e.target.value)}
                 onBlur={() =>
-                  setTrainSamplesInput(String(clampInt(trainSamplesInput, 20, 2000, 350)))
+                  setTrainSamplesInput(String(clampInt(trainSamplesInput, 20, 3000, 350)))
                 }
                 className="w-full rounded-lg border border-white/25 bg-[#08041f]/80 px-3 py-1.5 text-xs text-white focus:border-[#ffb86b] focus:outline-none"
               />

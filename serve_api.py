@@ -1120,7 +1120,7 @@ class ExperimentRequest(BaseModel):
     dataset_source: Literal["default", "synthetic"] = "default"
     target_col: str = "Class"
     test_ratio: float = Field(default=0.2, ge=0.1, le=0.4)
-    train_samples: int = Field(default=350, ge=20, le=2000)
+    train_samples: int = Field(default=350, ge=20, le=3000)
     test_samples: int = Field(default=150, ge=10, le=5000)
     reduction: Literal["pca", "mutual_info"] = "pca"
 
@@ -2083,7 +2083,7 @@ def create_app(
         filename: str = Query(default="uploaded.csv"),
         target_col: str = Query(default="Class"),
         test_ratio: float = Query(default=0.2, ge=0.1, le=0.4),
-        train_samples: int = Query(default=350, ge=20, le=2000),
+        train_samples: int = Query(default=350, ge=20, le=3000),
         test_samples: int = Query(default=150, ge=10, le=5000),
         reduction: Literal["pca", "mutual_info"] = Query(default="pca"),
     ) -> dict[str, Any]:

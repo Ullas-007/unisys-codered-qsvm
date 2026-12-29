@@ -18,7 +18,7 @@ export interface ModelResult {
   p95LatencyMs: number | null
 }
 
-// Verified 6-model benchmark on 750 test transactions (45 fraud)
+// Verified 6-model benchmark on 3,000 train (180 fraud) / 750 test (45 fraud)
 export const modelResults: ModelResult[] = [
   {
     model: 'Logistic Regression (Calibrated)',
@@ -76,61 +76,61 @@ export const modelResults: ModelResult[] = [
   },
 ]
 
-// Verified 6-model HQNN benchmark on 350 train (21 fraud) / 750 test (45 fraud)
+// Verified 6-model HQNN benchmark on 3,000 train (180 fraud) / 750 test (45 fraud)
 export const hqnnModelResults: ModelResult[] = [
   {
     model: 'Logistic Regression (Calibrated)',
     short: 'LR',
-    tp: 29, tn: 705, fp: 0, fn: 16,
-    precision: 1.0, recall: 0.6444, f1: 0.7838,
-    rocAuc: 0.9666, prAuc: 0.9437,
-    runtime_s: 0.09, threshold: 0.5, expectedCost: 160.0,
-    escalationRate: 0.0, fallbackCount: 0, p95LatencyMs: 7.028,
+    tp: 40, tn: 705, fp: 0, fn: 5,
+    precision: 1.0, recall: 0.8889, f1: 0.9412,
+    rocAuc: 0.9758, prAuc: 0.9484,
+    runtime_s: 0.2692, threshold: 0.5, expectedCost: 50.0,
+    escalationRate: 0.0, fallbackCount: 0, p95LatencyMs: 6.045,
   },
   {
     model: 'Two-Stage (LR + HQNN)',
     short: 'LR+HQNN',
-    tp: 38, tn: 705, fp: 0, fn: 7,
-    precision: 1.0, recall: 0.8444, f1: 0.9157,
-    rocAuc: 0.9666, prAuc: 0.9437,
-    runtime_s: 35.1152, threshold: 0.2695, expectedCost: 70.0,
-    escalationRate: 0.036, fallbackCount: 0, p95LatencyMs: 8.224,
+    tp: 42, tn: 698, fp: 7, fn: 3,
+    precision: 0.8571, recall: 0.9333, f1: 0.8936,
+    rocAuc: 0.9758, prAuc: 0.9484,
+    runtime_s: 240.543, threshold: 0.0533, expectedCost: 37.0,
+    escalationRate: 0.0053, fallbackCount: 0, p95LatencyMs: 5.561,
   },
   {
     model: 'XGBoost (Calibrated)',
     short: 'XGB',
-    tp: 41, tn: 702, fp: 3, fn: 4,
-    precision: 0.9318, recall: 0.9111, f1: 0.9213,
-    rocAuc: 0.9883, prAuc: 0.9504,
-    runtime_s: 0.9011, threshold: 0.5, expectedCost: 43.0,
-    escalationRate: 0.0, fallbackCount: 0, p95LatencyMs: 11.602,
+    tp: 42, tn: 704, fp: 1, fn: 3,
+    precision: 0.9767, recall: 0.9333, f1: 0.9545,
+    rocAuc: 0.9657, prAuc: 0.9409,
+    runtime_s: 1.7994, threshold: 0.5, expectedCost: 31.0,
+    escalationRate: 0.0, fallbackCount: 0, p95LatencyMs: 10.555,
   },
   {
     model: 'Two-Stage (XGBoost + HQNN)',
     short: 'XGB+HQNN',
-    tp: 41, tn: 704, fp: 1, fn: 4,
-    precision: 0.9762, recall: 0.9111, f1: 0.9425,
-    rocAuc: 0.9884, prAuc: 0.9518,
-    runtime_s: 46.19, threshold: 0.5315, expectedCost: 41.0,
-    escalationRate: 0.0213, fallbackCount: 0, p95LatencyMs: 23.339,
+    tp: 42, tn: 702, fp: 3, fn: 3,
+    precision: 0.9333, recall: 0.9333, f1: 0.9333,
+    rocAuc: 0.9657, prAuc: 0.9404,
+    runtime_s: 247.2254, threshold: 0.163, expectedCost: 33.0,
+    escalationRate: 0.004, fallbackCount: 0, p95LatencyMs: 9.029,
   },
   {
     model: 'Soft Voting (LR 0.25 + XGB 0.75)',
     short: 'Voting',
     tp: 41, tn: 704, fp: 1, fn: 4,
     precision: 0.9762, recall: 0.9111, f1: 0.9425,
-    rocAuc: 0.9707, prAuc: 0.9446,
-    runtime_s: 1.0112, threshold: 0.5, expectedCost: 41.0,
-    escalationRate: 0.0, fallbackCount: 0, p95LatencyMs: 19.377,
+    rocAuc: 0.9731, prAuc: 0.946,
+    runtime_s: 2.0902, threshold: 0.5, expectedCost: 41.0,
+    escalationRate: 0.0, fallbackCount: 0, p95LatencyMs: 14.395,
   },
   {
     model: 'Two-Stage (Soft Voting + HQNN)',
     short: 'Vote+HQNN',
-    tp: 41, tn: 704, fp: 1, fn: 4,
-    precision: 0.9762, recall: 0.9111, f1: 0.9425,
-    rocAuc: 0.9708, prAuc: 0.9456,
-    runtime_s: 43.3517, threshold: 0.4685, expectedCost: 41.0,
-    escalationRate: 0.0467, fallbackCount: 0, p95LatencyMs: 17.365,
+    tp: 42, tn: 702, fp: 3, fn: 3,
+    precision: 0.9333, recall: 0.9333, f1: 0.9333,
+    rocAuc: 0.973, prAuc: 0.945,
+    runtime_s: 251.4553, threshold: 0.148, expectedCost: 33.0,
+    escalationRate: 0.0053, fallbackCount: 0, p95LatencyMs: 14.445,
   },
 ]
 
