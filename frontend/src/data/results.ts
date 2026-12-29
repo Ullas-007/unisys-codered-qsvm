@@ -180,24 +180,3 @@ export const sweepAData: SweepPoint[] = [
   { trainSamples: 1400, model: 'QSVM', f1: 0.5167, prAuc: 0.582, rocAuc: 0.8619, costPer100: 22.429 },
   { trainSamples: 1400, model: 'Two-Stage Tuned', f1: 0.7586, prAuc: 0.8334, rocAuc: 0.9149, costPer100: 14.571 },
 ]
-
-export interface SweepBRow {
-  label: string
-  fraudPct: string
-  lrPrAuc: string
-  rfPrAuc: string
-  qsvmPrAuc: string
-  twoStagePrAuc: string
-  guardrailedCost100: string
-  highlight?: boolean
-}
-
-// Sweep B — Fixed 350 train vs. test size scaling (real data/creditcard.csv)
-export const sweepBData: SweepBRow[] = [
-  { label: '50 test tx', fraudPct: '6.00%', lrPrAuc: '0.6894', rfPrAuc: '0.6989', qsvmPrAuc: '0.7436', twoStagePrAuc: '0.6894', guardrailedCost100: '20.00' },
-  { label: '150 test tx', fraudPct: '6.00%', lrPrAuc: '0.9145', rfPrAuc: '0.8970', qsvmPrAuc: '0.6875', twoStagePrAuc: '0.9201', guardrailedCost100: '6.67', highlight: true },
-  { label: '500 test tx', fraudPct: '6.00%', lrPrAuc: '0.8072', rfPrAuc: '0.8215', qsvmPrAuc: '0.5670', twoStagePrAuc: '0.8215', guardrailedCost100: '16.00' },
-  { label: '1,500 test tx', fraudPct: '6.00%', lrPrAuc: '0.8798', rfPrAuc: '0.8792', qsvmPrAuc: '0.6906', twoStagePrAuc: '0.8839', guardrailedCost100: '10.87' },
-  { label: '5,000 test tx', fraudPct: '1.96%', lrPrAuc: '0.8748', rfPrAuc: '0.8494', qsvmPrAuc: '0.4639', twoStagePrAuc: '0.8770', guardrailedCost100: '3.60' },
-  { label: 'Full 227,845 / 56,962 (ref)', fraudPct: '0.172%', lrPrAuc: '0.7156', rfPrAuc: '0.7512', qsvmPrAuc: '—', twoStagePrAuc: '—', guardrailedCost100: '—' },
-]

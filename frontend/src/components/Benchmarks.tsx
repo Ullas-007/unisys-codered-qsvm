@@ -1,5 +1,4 @@
 import { useState } from 'react'
-import { sweepBData } from '../data/results'
 import RiseBars from './RiseBars'
 import SweepLines from './SweepLines'
 import ExperimentPanel, { type ExperimentState } from './ExperimentPanel'
@@ -78,63 +77,6 @@ export default function Benchmarks({ experiment, onExperimentComplete, onReset }
           <SweepLines metric={metric} label={METRIC_META[metric].label} />
         </section>
       </div>
-
-      {/* Sweep B Table */}
-      <section className="fs-surface overflow-hidden rounded-xl">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/15 px-5 py-3.5">
-          <h2 className="text-[13px] font-semibold text-white">
-            Sweep B — Fixed 350 Train vs. Test Size Scaling
-          </h2>
-          <span className="text-xs text-[#cfc6f5]">
-            Includes full 227,845 / 56,962 classical reference
-          </span>
-        </div>
-        <div className="overflow-x-auto">
-          <table className="w-full border-collapse text-left text-[13px]">
-            <thead>
-              <tr className="bg-white/10 text-[11px] font-medium text-[#cfc6f5]">
-                <th className="px-5 py-2.5 font-medium">Test Split</th>
-                <th className="px-3 py-2.5 text-right font-medium">Fraud %</th>
-                <th className="px-3 py-2.5 text-right font-medium">LR PR-AUC</th>
-                <th className="px-3 py-2.5 text-right font-medium">RF PR-AUC</th>
-                <th className="px-3 py-2.5 text-right font-medium">QSVM PR-AUC</th>
-                <th className="px-3 py-2.5 text-right font-medium">Two-Stage PR-AUC</th>
-                <th className="px-5 py-2.5 text-right font-medium">Guardrailed Cost/100</th>
-              </tr>
-            </thead>
-            <tbody>
-              {sweepBData.map((row) => (
-                <tr
-                  key={row.label}
-                  className={`border-t border-white/12 ${
-                    row.highlight ? 'bg-emerald-500/15' : 'hover:bg-white/5'
-                  }`}
-                >
-                  <td
-                    className={`whitespace-nowrap px-5 py-3 text-white ${
-                      row.highlight ? 'font-semibold' : ''
-                    }`}
-                  >
-                    {row.label}
-                  </td>
-                  <td className="px-3 py-3 text-right text-[#e4dcff]">{row.fraudPct}</td>
-                  <td className="px-3 py-3 text-right text-[#e4dcff]">{row.lrPrAuc}</td>
-                  <td className="px-3 py-3 text-right text-[#e4dcff]">{row.rfPrAuc}</td>
-                  <td className="px-3 py-3 text-right text-[#e4dcff]">{row.qsvmPrAuc}</td>
-                  <td className="px-3 py-3 text-right text-[#e4dcff]">{row.twoStagePrAuc}</td>
-                  <td
-                    className={`px-5 py-3 text-right ${
-                      row.highlight ? 'font-semibold text-[#6dffc0]' : 'text-[#e4dcff]'
-                    }`}
-                  >
-                    {row.guardrailedCost100}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </section>
 
       {/* Quiet Deliverable Figures Row */}
       <section className="grid gap-5 md:grid-cols-2">
