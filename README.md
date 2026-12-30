@@ -1,4 +1,4 @@
-# Unisys Challenge 07 — Hybrid Quantum-Classical Credit Card Fraud Detection (QSVM)
+Hybrid Quantum-Classical Credit Card Fraud Detection (QSVM)
 
 Production-ready, leak-free hybrid fraud detection system combining classical baselines (**Logistic Regression**, **Random Forest**), a **4-qubit PennyLane Quantum Kernel Support Vector Machine (QSVM)**, and a guardrailed **Two-Stage (Calibrated Classical Pre-Filter + Selective QSVM)** cascade with cost-sensitive threshold tuning, dispute-auditable reason codes, PSI drift monitoring, and a FastAPI scoring microservice.
 
